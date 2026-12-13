@@ -246,6 +246,16 @@ export interface QAEvalRunConfig {
   use_mmr?: boolean
   mmr_diversity?: number
   sample_limit?: number | null
+  use_self_check?: boolean
+  rerank_enabled?: boolean
+  rerank_provider?: string | null
+  rerank_model?: string | null
+  rerank_candidate_pool?: number | null
+  rerank_top_n?: number | null
+  rerank_min_score?: number | null
+  judge_model?: string | null
+  judge_provider?: string | null
+  use_llm_judge?: boolean
 }
 
 export interface QAEvalRun {

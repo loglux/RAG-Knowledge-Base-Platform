@@ -104,9 +104,12 @@ export function KBDetailsPage() {
   const [qaRunConfig, setQaRunConfig] = useState({
     top_k: 5,
     retrieval_mode: 'dense' as 'dense' | 'hybrid',
+    use_self_check: false,
+    rerank_enabled: false,
   })
   const [qaRunning, setQaRunning] = useState(false)
   const [qaPresetRunning, setQaPresetRunning] = useState(false)
+  const [qaApplyingRunId, setQaApplyingRunId] = useState<string | null>(null)
   const [qaRunError, setQaRunError] = useState<string | null>(null)
   const [qaSelectedRun, setQaSelectedRun] = useState<QAEvalRunDetail | null>(null)
   const [qaFilter, setQaFilter] = useState('')
@@ -308,6 +311,8 @@ export function KBDetailsPage() {
       const run = await apiClient.runGoldEval(id, {
         top_k: qaRunConfig.top_k,
         retrieval_mode: qaRunConfig.retrieval_mode,
+        use_self_check: qaRunConfig.use_self_check,
+        rerank_enabled: qaRunConfig.rerank_enabled,
       })
       const runs = await apiClient.listAutoTuneRuns(id)
       setQaRuns(runs)
@@ -321,6 +326,9 @@ export function KBDetailsPage() {
   }
 
   const qaPresetConfigs = [
+    // Retrieval sweep (original presets). Judge/recall scores from these
+    // tend to barely move once retrieval is past a basic threshold - see
+    // the generation sweep below for the params that usually matter more.
     { label: 'Dense top_k=5', config: { top_k: 5, retrieval_mode: 'dense' as const } },
     { label: 'Dense top_k=10', config: { top_k: 10, retrieval_mode: 'dense' as const } },
     { label: 'Hybrid top_k=5 lex=5 w=0.6', config: { top_k: 5, retrieval_mode: 'hybrid' as const, lexical_top_k: 5, hybrid_dense_weight: 0.6, hybrid_lexical_weight: 0.4 } },
@@ -331,6 +339,13 @@ export function KBDetailsPage() {
     { label: 'Hybrid top_k=10 lex=5 w=0.8', config: { top_k: 10, retrieval_mode: 'hybrid' as const, lexical_top_k: 5, hybrid_dense_weight: 0.8, hybrid_lexical_weight: 0.2 } },
     { label: 'Hybrid top_k=10 lex=10 w=0.6', config: { top_k: 10, retrieval_mode: 'hybrid' as const, lexical_top_k: 10, hybrid_dense_weight: 0.6, hybrid_lexical_weight: 0.4 } },
     { label: 'Hybrid top_k=10 lex=10 w=0.8', config: { top_k: 10, retrieval_mode: 'hybrid' as const, lexical_top_k: 10, hybrid_dense_weight: 0.8, hybrid_lexical_weight: 0.2 } },
+    // Generation sweep, fixed on a reasonable hybrid retrieval baseline.
+    // Varies the params that actually touch answer quality once retrieval
+    // is already finding the right chunk - self-check and rerank.
+    { label: 'Gen: baseline (no self-check, no rerank)', config: { top_k: 10, retrieval_mode: 'hybrid' as const, lexical_top_k: 10, hybrid_dense_weight: 0.6, hybrid_lexical_weight: 0.4, use_self_check: false, rerank_enabled: false } },
+    { label: 'Gen: self-check on', config: { top_k: 10, retrieval_mode: 'hybrid' as const, lexical_top_k: 10, hybrid_dense_weight: 0.6, hybrid_lexical_weight: 0.4, use_self_check: true, rerank_enabled: false } },
+    { label: 'Gen: rerank on', config: { top_k: 10, retrieval_mode: 'hybrid' as const, lexical_top_k: 10, hybrid_dense_weight: 0.6, hybrid_lexical_weight: 0.4, use_self_check: false, rerank_enabled: true } },
+    { label: 'Gen: self-check + rerank', config: { top_k: 10, retrieval_mode: 'hybrid' as const, lexical_top_k: 10, hybrid_dense_weight: 0.6, hybrid_lexical_weight: 0.4, use_self_check: true, rerank_enabled: true } },
   ]
 
   const handleRunPresetSuite = async () => {
@@ -357,6 +372,22 @@ export function KBDetailsPage() {
       setQaSelectedRun(detail)
     } catch (err) {
       setQaRunsError(err instanceof Error ? err.message : 'Failed to load run details')
+    }
+  }
+
+  const handleApplyRun = async (runId: string) => {
+    if (!id) return
+    if (!window.confirm('Apply this run\'s config to the knowledge base? This overwrites the current retrieval settings, LLM model/provider, temperature, and self-check toggle.')) return
+    setQaApplyingRunId(runId)
+    try {
+      await apiClient.applyEvalRunConfig(id, runId)
+      const updated = await apiClient.getKnowledgeBase(id)
+      setKb(updated)
+      loadRetrievalSettings(id)
+    } catch (err) {
+      setQaRunsError(err instanceof Error ? err.message : 'Failed to apply run config')
+    } finally {
+      setQaApplyingRunId(null)
     }
   }
 
@@ -1107,6 +1138,26 @@ export function KBDetailsPage() {
                   <option value="hybrid">Hybrid</option>
                 </select>
               </div>
+              <div className="flex gap-3">
+                <label className="flex items-center gap-2 text-gray-300">
+                  <input
+                    type="checkbox"
+                    checked={qaRunConfig.use_self_check}
+                    onChange={(e) => setQaRunConfig({ ...qaRunConfig, use_self_check: e.target.checked })}
+                    className="rounded border-gray-600 bg-gray-800"
+                  />
+                  <span>Self-check</span>
+                </label>
+                <label className="flex items-center gap-2 text-gray-300">
+                  <input
+                    type="checkbox"
+                    checked={qaRunConfig.rerank_enabled}
+                    onChange={(e) => setQaRunConfig({ ...qaRunConfig, rerank_enabled: e.target.checked })}
+                    className="rounded border-gray-600 bg-gray-800"
+                  />
+                  <span>Rerank</span>
+                </label>
+              </div>
               <div>
                 <Button
                   onClick={handleRunGoldEval}
@@ -1180,9 +1231,19 @@ export function KBDetailsPage() {
                   const recallRaw = typeof metrics?.recall_avg === 'number'
                     ? (metrics.recall_avg as number)
                     : null
-                  const recommendedScore = (recallRaw !== null && noAnswerAccRaw !== null)
-                    ? ((recallRaw + noAnswerAccRaw) / 2).toFixed(3)
-                    : '—'
+                  const judgeAvg = typeof metrics?.llm_judge_avg === 'number'
+                    ? (metrics.llm_judge_avg as number)
+                    : null
+                  // Judge score is the trustworthy headline number once present.
+                  // The recall+no_answer blend is a fallback for older runs from
+                  // before the judge existed - it can't actually discriminate
+                  // between configs (recall saturates near 1.0 for most KBs).
+                  const recommendedScore = judgeAvg !== null
+                    ? judgeAvg.toFixed(3)
+                    : (recallRaw !== null && noAnswerAccRaw !== null)
+                      ? ((recallRaw + noAnswerAccRaw) / 2).toFixed(3)
+                      : '—'
+                  const recommendedLabel = judgeAvg !== null ? 'Judge score' : 'Recommended (legacy)'
                   const denseWeight = typeof config?.dense_weight === 'number'
                     ? config.dense_weight
                     : (typeof config?.hybrid_dense_weight === 'number' ? config.hybrid_dense_weight : null)
@@ -1216,8 +1277,12 @@ export function KBDetailsPage() {
                             {configLabel}
                           </div>
                         )}
+                        <div className="text-gray-200 font-medium">
+                          {recommendedLabel}: {recommendedScore}
+                        </div>
                         <div className="text-gray-500">
-                          EM {exact} • F1 {f1} • Concise {concise} • Recall {recall} • No‑answer {noAnswerAcc} • Recommended {recommendedScore} • {run.sample_count} samples
+                          Recall {recall} • No‑answer {noAnswerAcc} • {run.sample_count} samples
+                          <span className="text-gray-600"> · EM {exact} • F1 {f1} • Concise {concise} (legacy, not reliable for generative answers)</span>
                         </div>
                         {run.status === 'running' && (
                           <div className="mt-1 text-[11px] text-gray-500">
@@ -1237,6 +1302,16 @@ export function KBDetailsPage() {
                       >
                         View
                       </Button>
+                      {run.status === 'completed' && (
+                        <Button
+                          onClick={() => handleApplyRun(run.id)}
+                          disabled={qaApplyingRunId === run.id}
+                          size="xs"
+                          title="Apply this config to the knowledge base's live settings"
+                        >
+                          {qaApplyingRunId === run.id ? 'Applying…' : 'Apply to KB'}
+                        </Button>
+                      )}
                       <Button
                         onClick={() => handleDeleteRun(run.id)}
                         disabled={qaDeleting}
@@ -1267,33 +1342,49 @@ export function KBDetailsPage() {
               {qaSelectedRun.run.metrics && (
                 <div className="mb-4 text-xs text-gray-300 bg-gray-900/70 border border-gray-800 rounded px-3 py-2">
                   {(() => {
-                    const recallRaw = typeof qaSelectedRun.run.metrics?.recall_avg === 'number'
-                      ? (qaSelectedRun.run.metrics.recall_avg as number)
-                      : null
-                    const noAnswerRaw = typeof qaSelectedRun.run.metrics?.no_answer_accuracy === 'number'
-                      ? (qaSelectedRun.run.metrics.no_answer_accuracy as number)
-                      : null
-                    const recommendedScore = (recallRaw !== null && noAnswerRaw !== null)
+                    const m = qaSelectedRun.run.metrics
+                    const judgeAvg = typeof m?.llm_judge_avg === 'number' ? (m.llm_judge_avg as number) : null
+                    const judgeCount = typeof m?.llm_judge_count === 'number' ? (m.llm_judge_count as number) : null
+                    const judgeErrors = typeof m?.llm_judge_errors === 'number' ? (m.llm_judge_errors as number) : 0
+                    const byType = (m?.llm_judge_by_question_type as Record<string, number> | undefined) || {}
+                    const recallRaw = typeof m?.recall_avg === 'number' ? (m.recall_avg as number) : null
+                    const noAnswerRaw = typeof m?.no_answer_accuracy === 'number' ? (m.no_answer_accuracy as number) : null
+                    const legacyScore = (recallRaw !== null && noAnswerRaw !== null)
                       ? ((recallRaw + noAnswerRaw) / 2).toFixed(3)
                       : '—'
                     return (
-                      <div className="mb-1">
-                        Recommended score (Recall + No‑answer)/2: {recommendedScore}
-                      </div>
+                      <>
+                        {judgeAvg !== null ? (
+                          <div className="mb-1 text-gray-100 font-medium">
+                            Judge score: {judgeAvg.toFixed(3)} ({judgeCount} graded
+                            {judgeErrors > 0 ? `, ${judgeErrors} judge errors` : ''})
+                          </div>
+                        ) : (
+                          <div className="mb-1">Legacy score (Recall + No‑answer)/2: {legacyScore}</div>
+                        )}
+                        {Object.keys(byType).length > 0 && (
+                          <div className="mb-1 text-gray-400">
+                            By question type: {Object.entries(byType)
+                              .map(([qtype, score]) => `${qtype}=${Number(score).toFixed(2)}`)
+                              .join(' • ')}
+                          </div>
+                        )}
+                      </>
                     )
                   })()}
-                  <div>
-                    EM: {typeof qaSelectedRun.run.metrics?.exact_match_avg === 'number'
+                  <div className="text-gray-500">
+                    Recall: {typeof qaSelectedRun.run.metrics?.recall_avg === 'number'
+                      ? (qaSelectedRun.run.metrics.recall_avg as number).toFixed(3)
+                      : '—'} • No‑answer: {typeof qaSelectedRun.run.metrics?.no_answer_accuracy === 'number'
+                      ? (qaSelectedRun.run.metrics.no_answer_accuracy as number).toFixed(3)
+                      : '—'}
+                    <span className="text-gray-600"> · EM: {typeof qaSelectedRun.run.metrics?.exact_match_avg === 'number'
                       ? qaSelectedRun.run.metrics.exact_match_avg.toFixed(3)
                       : '—'} • F1: {typeof qaSelectedRun.run.metrics?.f1_avg === 'number'
                       ? qaSelectedRun.run.metrics.f1_avg.toFixed(3)
                       : '—'} • Concise: {typeof qaSelectedRun.run.metrics?.concise_f1_avg === 'number'
                       ? (qaSelectedRun.run.metrics.concise_f1_avg as number).toFixed(3)
-                      : '—'} • Recall: {typeof qaSelectedRun.run.metrics?.recall_avg === 'number'
-                      ? (qaSelectedRun.run.metrics.recall_avg as number).toFixed(3)
-                      : '—'} • No‑answer: {typeof qaSelectedRun.run.metrics?.no_answer_accuracy === 'number'
-                      ? (qaSelectedRun.run.metrics.no_answer_accuracy as number).toFixed(3)
-                      : '—'}
+                      : '—'} (legacy, not reliable for generative answers)</span>
                   </div>
                 </div>
               )}
@@ -1340,6 +1431,26 @@ export function KBDetailsPage() {
                         <span className="text-gray-500">Answer:</span>{' '}
                         <span className="text-gray-200">{result.answer || '—'}</span>
                       </div>
+                      {(() => {
+                        const judge = result.metrics?.llm_judge as
+                          | { verdict?: string; score?: number | null; reasoning?: string }
+                          | undefined
+                        if (!judge) return null
+                        return (
+                          <div>
+                            <span className="text-gray-500">Judge:</span>{' '}
+                            <span className={
+                              judge.verdict === 'correct' ? 'text-green-400'
+                                : judge.verdict === 'partial' ? 'text-yellow-400'
+                                : judge.verdict === 'incorrect' ? 'text-red-400'
+                                : 'text-gray-400'
+                            }>
+                              {judge.verdict || '—'}
+                            </span>
+                            {judge.reasoning && <span className="text-gray-500"> — {judge.reasoning}</span>}
+                          </div>
+                        )
+                      })()}
                       <div className="text-gray-500">
                         Metrics: {result.metrics ? JSON.stringify(result.metrics) : '—'}
                       </div>

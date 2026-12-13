@@ -25,6 +25,7 @@ from app.models.schemas import (
     QAEvalRunRequest,
     QAEvalRunResponse,
     QASampleUploadResponse,
+    RetrievalSettingsUpdate,
 )
 from app.services.qa_eval import (
     NO_ANSWER_SENTINEL,
@@ -62,6 +63,7 @@ def _parse_csv_samples(content: str, kb_id: UUID) -> List[QASample]:
         chunk_index_raw = (row.get("chunk_index") or "").strip()
         chunk_index = int(chunk_index_raw) if chunk_index_raw.isdigit() else None
         source_span = (row.get("source_span") or "").strip() or None
+        question_type = (row.get("question_type") or "").strip() or None
 
         samples.append(
             QASample(
@@ -71,6 +73,7 @@ def _parse_csv_samples(content: str, kb_id: UUID) -> List[QASample]:
                 document_id=document_id,
                 chunk_index=chunk_index,
                 source_span=source_span,
+                question_type=question_type,
                 sample_type="gold",
             )
         )
@@ -95,6 +98,7 @@ def _parse_json_samples(payload: list, kb_id: UUID) -> List[QASample]:
         elif not isinstance(chunk_index, int):
             chunk_index = None
         source_span = item.get("source_span") or None
+        question_type = item.get("question_type") or None
 
         samples.append(
             QASample(
@@ -104,6 +108,7 @@ def _parse_json_samples(payload: list, kb_id: UUID) -> List[QASample]:
                 document_id=document_id,
                 chunk_index=chunk_index,
                 source_span=source_span,
+                question_type=question_type,
                 sample_type="gold",
             )
         )
@@ -221,6 +226,16 @@ async def run_gold_eval(
         use_mmr=payload.use_mmr,
         mmr_diversity=payload.mmr_diversity,
         sample_limit=payload.sample_limit,
+        use_self_check=payload.use_self_check,
+        rerank_enabled=payload.rerank_enabled,
+        rerank_provider=payload.rerank_provider,
+        rerank_model=payload.rerank_model,
+        rerank_candidate_pool=payload.rerank_candidate_pool,
+        rerank_top_n=payload.rerank_top_n,
+        rerank_min_score=payload.rerank_min_score,
+        judge_model=payload.judge_model,
+        judge_provider=payload.judge_provider,
+        use_llm_judge=payload.use_llm_judge,
     )
 
     try:
@@ -383,6 +398,85 @@ async def delete_eval_run(
     await db.delete(run)
     await db.flush()
     return None
+
+
+@router.post(
+    "/knowledge-bases/{kb_id}/auto-tune/runs/{run_id}/apply",
+)
+async def apply_eval_run_config(
+    kb_id: UUID,
+    run_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Copy a completed eval run's config onto the knowledge base's live settings.
+
+    Overwrites the KB's stored retrieval-settings overrides (same as PUT
+    /{kb_id}/retrieval-settings) plus the KB-level llm_model/llm_provider/
+    temperature/use_self_check columns, so the config that scored best in
+    the sweep becomes what actual chat traffic uses.
+    """
+    kb = await db.get(KnowledgeBaseModel, kb_id)
+    if not kb:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Knowledge base not found"
+        )
+
+    run = await db.get(QAEvalRun, run_id)
+    if not run or run.knowledge_base_id != kb_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+    if run.status != "completed" or not run.config_json:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Run has no usable config (not completed, or config missing)",
+        )
+
+    config = json.loads(run.config_json)
+
+    retrieval_update = RetrievalSettingsUpdate(
+        top_k=config.get("top_k"),
+        retrieval_mode=config.get("retrieval_mode"),
+        lexical_top_k=config.get("lexical_top_k"),
+        hybrid_dense_weight=config.get("dense_weight"),
+        hybrid_lexical_weight=config.get("lexical_weight"),
+        max_context_chars=config.get("max_context_chars"),
+        score_threshold=config.get("score_threshold"),
+        use_mmr=config.get("use_mmr"),
+        mmr_diversity=config.get("mmr_diversity"),
+        rerank_enabled=config.get("rerank_enabled"),
+        rerank_provider=config.get("rerank_provider"),
+        rerank_model=config.get("rerank_model"),
+        rerank_candidate_pool=config.get("rerank_candidate_pool"),
+        rerank_top_n=config.get("rerank_top_n"),
+        rerank_min_score=config.get("rerank_min_score"),
+        bm25_match_mode=config.get("bm25_match_mode"),
+        bm25_min_should_match=config.get("bm25_min_should_match"),
+        bm25_use_phrase=config.get("bm25_use_phrase"),
+        bm25_analyzer=config.get("bm25_analyzer"),
+    )
+    retrieval_data = retrieval_update.model_dump(exclude_none=True)
+    kb.retrieval_settings_json = json.dumps(retrieval_data) if retrieval_data else None
+
+    if config.get("llm_model"):
+        kb.llm_model = config["llm_model"]
+    if config.get("llm_provider"):
+        kb.llm_provider = config["llm_provider"]
+    if config.get("temperature") is not None:
+        kb.temperature = config["temperature"]
+    kb.use_self_check = bool(config.get("use_self_check", False))
+
+    await db.commit()
+    await db.refresh(kb)
+
+    return {
+        "applied": True,
+        "knowledge_base_id": kb_id,
+        "run_id": run_id,
+        "retrieval_settings": retrieval_data,
+        "llm_model": kb.llm_model,
+        "llm_provider": kb.llm_provider,
+        "temperature": kb.temperature,
+        "use_self_check": kb.use_self_check,
+    }
 
 
 @router.delete(

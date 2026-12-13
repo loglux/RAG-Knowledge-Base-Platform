@@ -767,6 +767,12 @@ class QASample(Base):
     chunk_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     source_span: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
+    question_type: Mapped[Optional[str]] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="factual | summary | comparison | multi_hop (optional, for per-type score breakdown)",
+    )
+
     sample_type: Mapped[str] = mapped_column(
         String(20),
         default="gold",

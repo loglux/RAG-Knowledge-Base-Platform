@@ -536,6 +536,13 @@ class APIClient {
     await this.client.delete(`/knowledge-bases/${kbId}/auto-tune/runs`)
   }
 
+  async applyEvalRunConfig(kbId: string, runId: string): Promise<Record<string, unknown>> {
+    const response = await this.client.post<Record<string, unknown>>(
+      `/knowledge-bases/${kbId}/auto-tune/runs/${runId}/apply`
+    )
+    return response.data
+  }
+
   // Documents
   async getDocuments(kbId: string, page = 1, pageSize = 20): Promise<PaginatedResponse<Document>> {
     const response = await this.client.get<PaginatedResponse<Document>>('/documents/', {

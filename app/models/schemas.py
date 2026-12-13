@@ -1102,6 +1102,16 @@ class QAEvalRunRequest(BaseModel):
     use_mmr: bool = False
     mmr_diversity: float = Field(default=0.5, ge=0.0, le=1.0)
     sample_limit: Optional[int] = Field(default=None, ge=1, le=1000)
+    use_self_check: bool = False
+    rerank_enabled: bool = False
+    rerank_provider: Optional[str] = None
+    rerank_model: Optional[str] = None
+    rerank_candidate_pool: Optional[int] = Field(default=None, ge=1, le=100)
+    rerank_top_n: Optional[int] = Field(default=None, ge=1, le=100)
+    rerank_min_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    judge_model: Optional[str] = None
+    judge_provider: Optional[str] = None
+    use_llm_judge: bool = True
 
 
 class QAEvalRunResponse(BaseModel):
