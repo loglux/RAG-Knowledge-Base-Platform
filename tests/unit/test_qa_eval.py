@@ -1,5 +1,7 @@
 """Unit tests for QA eval scoring helpers."""
 
+from types import SimpleNamespace
+
 from app.services.kb_tune import CURRENT, pick_winner
 from app.services.qa_eval import (
     _parse_judge_response,
@@ -7,6 +9,7 @@ from app.services.qa_eval import (
     compute_f1,
     compute_recall_from_source_span,
     compute_recall_from_sources,
+    spread_across_documents,
 )
 
 
@@ -80,3 +83,13 @@ class TestPickWinner:
 
     def test_switches_on_a_clear_gain(self):
         assert pick_winner({CURRENT: (0.60, 0.9), "other": (0.70, 0.8)}) == "other"
+
+
+def test_spread_takes_answerable_samples_from_every_document():
+    def sample(document, answer="yes"):
+        return SimpleNamespace(document_id=document, answer=answer)
+
+    a1, a2, a3, b1, b2 = sample("a"), sample("a"), sample("a"), sample("b"), sample("b")
+    unanswerable = sample("c", "__NO_ANSWER__")
+    picked = spread_across_documents([a1, a2, a3, unanswerable, b1, b2], 4)
+    assert picked == [a1, b1, a2, b2]

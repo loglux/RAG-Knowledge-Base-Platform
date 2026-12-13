@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from dataclasses import asdict, dataclass
+from itertools import zip_longest
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import delete, select
@@ -289,6 +290,8 @@ class GoldEvalConfig:
     mmr_diversity: float = 0.5
     sample_limit: Optional[int] = None
     sample_type: str = "gold"
+    # With a sample_limit: answerable samples only, taken evenly across documents.
+    spread_samples: bool = False
     # Generation-side knobs. The original preset sweep only varied retrieval
     # params; for a KB where retrieval is already near-ceiling, the config
     # differences that matter are on this side instead.
@@ -319,11 +322,22 @@ async def replace_gold_samples(db: AsyncSession, kb_id, samples: List[QASample])
     return len(samples)
 
 
+def spread_across_documents(samples: List[QASample], limit: int) -> List[QASample]:
+    """One answerable sample per document in turn, so a limit does not mean "the first ones"."""
+    by_document: Dict[Any, List[QASample]] = {}
+    for sample in samples:
+        if not is_no_answer_expected(sample.answer):
+            by_document.setdefault(sample.document_id, []).append(sample)
+    rounds = zip_longest(*by_document.values())
+    return [sample for group in rounds for sample in group if sample is not None][:limit]
+
+
 async def _load_gold_samples(
     db: AsyncSession,
     kb_id,
     sample_limit: Optional[int],
     sample_type: str = "gold",
+    spread: bool = False,
 ) -> List[QASample]:
     query = (
         select(QASample)
@@ -333,6 +347,9 @@ async def _load_gold_samples(
         )
         .order_by(QASample.created_at.asc())
     )
+    if sample_limit and spread:
+        rows = (await db.execute(query)).scalars().all()
+        return spread_across_documents(list(rows), sample_limit)
     if sample_limit:
         query = query.limit(sample_limit)
     result = await db.execute(query)
@@ -345,7 +362,9 @@ async def run_gold_evaluation_on_run(
     run: QAEvalRun,
     config: GoldEvalConfig,
 ) -> QAEvalRun:
-    samples = await _load_gold_samples(db, kb.id, config.sample_limit, config.sample_type)
+    samples = await _load_gold_samples(
+        db, kb.id, config.sample_limit, config.sample_type, config.spread_samples
+    )
     if not samples:
         raise ValueError("No gold QA samples found for this knowledge base.")
 

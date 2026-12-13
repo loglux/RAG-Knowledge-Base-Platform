@@ -245,7 +245,12 @@ async def run_tune(kb_id: UUID) -> None:
         scores: Dict[str, tuple[float, float]] = {}
         for number, (name, preset) in enumerate(presets.items()):
             state.update(stage=f"Testing: {name}", done=number, total=len(presets))
-            config = replace(preset, sample_type=sample_type, sample_limit=QUESTION_COUNT)
+            config = replace(
+                preset,
+                sample_type=sample_type,
+                sample_limit=QUESTION_COUNT,
+                spread_samples=True,
+            )
             async with get_db_session() as db:
                 kb = await _get_kb(db, kb_id)
                 run = await create_gold_run(db, kb, config)
