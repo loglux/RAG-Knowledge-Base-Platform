@@ -6,7 +6,7 @@ Provides abstract interface for different LLM services (OpenAI, Anthropic, Ollam
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import List, Optional
+from typing import AsyncIterator, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -403,6 +403,16 @@ class BaseLLMService(ABC):
             Exception: If generation fails after retries
         """
         pass
+
+    async def stream(
+        self,
+        messages: List[Message],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncIterator[str]:
+        """Yield the completion in pieces; providers override this with real streaming."""
+        response = await self.generate(messages, temperature, max_tokens)
+        yield response.content
 
     @abstractmethod
     async def close(self):

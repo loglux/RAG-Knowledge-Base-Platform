@@ -6,7 +6,7 @@ Combines retrieval and generation for question answering over knowledge bases.
 
 import logging
 import re
-from typing import Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -122,6 +122,8 @@ Retrieved Context:
         context_window: Optional[int] = None,
         db: Optional[AsyncSession] = None,
         kb_id: Optional[UUID] = None,
+        on_token: Optional[Callable[[str], Awaitable[None]]] = None,
+        on_status: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> RAGResponse:
         """
         Answer a question using RAG.
@@ -299,10 +301,14 @@ Retrieved Context:
                 llm_service=llm_service,
                 conversation_history=conversation_history,
                 db=db,
+                # Self-check may rewrite the draft, so the draft is never streamed.
+                on_token=None if use_self_check else on_token,
             )
 
             # Validate and refine answer with self-check (if enabled)
             if use_self_check:
+                if on_status:
+                    await on_status("Checking the answer against sources...")
                 logger.info("[SELF-CHECK] Running validation on draft answer")
                 logger.info("🔍 Running self-check validation on draft answer")
                 answer = await self._self_check_answer(
@@ -406,6 +412,7 @@ Retrieved Context:
         llm_service: Optional[BaseLLMService] = None,
         conversation_history: Optional[List[Dict[str, str]]] = None,
         db: Optional[AsyncSession] = None,
+        on_token: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> tuple[str, Optional[UUID]]:
         """
         Generate answer using LLM with context.
@@ -474,18 +481,22 @@ Retrieved Context:
             # Add current question
             messages.append(Message(role="user", content=user_prompt))
 
-            response = await service.generate(
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens or settings.OPENAI_MAX_TOKENS,
-            )
+            limit = max_tokens or settings.OPENAI_MAX_TOKENS
+            if on_token:
+                parts: List[str] = []
+                async for piece in service.stream(messages, temperature, limit):
+                    parts.append(piece)
+                    await on_token(piece)
+                answer = "".join(parts).strip()
+            else:
+                response = await service.generate(
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=limit,
+                )
+                answer = response.content.strip()
 
-            answer = response.content.strip()
-
-            logger.debug(
-                f"Generated answer: {len(answer)} chars "
-                f"(tokens: {response.total_tokens if response.total_tokens else 'N/A'})"
-            )
+            logger.debug(f"Generated answer: {len(answer)} chars")
 
             return answer, prompt_version_id
 

@@ -1,18 +1,20 @@
 """Chat/Query endpoints for RAG."""
 
+import asyncio
 import json
 import logging
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings as app_settings
 from app.core.ownership import check_ownership, ownership_filter
-from app.db.session import get_db
+from app.db.session import get_db, get_db_session
 from app.dependencies import get_current_user_id
 from app.models.database import AppSettings as AppSettingsModel
 from app.models.database import ChatMessage as ChatMessageModel
@@ -44,6 +46,7 @@ from app.utils.time import utcnow
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_stream_tasks: set = set()
 
 
 def _format_chat_error(exc: Exception) -> tuple[int, str]:
@@ -88,6 +91,70 @@ async def chat_query(
 
     Returns answer with sources and confidence scores.
     """
+    return await _run_chat(request, db, user_id, rag_service)
+
+
+@router.post("/stream")
+async def chat_query_stream(
+    request: ChatRequest,
+    user_id: Optional[int] = Depends(get_current_user_id),
+    rag_service: RAGService = Depends(get_rag_service),
+):
+    """Same as POST /, delivered as server-sent events: token, status, done, error."""
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def on_token(text: str) -> None:
+        queue.put_nowait(("token", {"text": text}))
+
+    async def on_status(text: str) -> None:
+        queue.put_nowait(("status", {"text": text}))
+
+    async def produce() -> None:
+        try:
+            async with get_db_session() as db:
+                response = await _run_chat(
+                    request, db, user_id, rag_service, on_token=on_token, on_status=on_status
+                )
+                await db.commit()
+            # Sent only after the session has committed the messages.
+            queue.put_nowait(("done", response.model_dump(mode="json")))
+        except HTTPException as exc:
+            queue.put_nowait(("error", {"detail": exc.detail}))
+        except Exception:
+            logger.exception("Streaming chat query failed")
+            queue.put_nowait(("error", {"detail": "Query failed. Please try again."}))
+
+    # Not cancelled on disconnect: the answer is still saved, as with POST /.
+    task = asyncio.create_task(produce())
+    _stream_tasks.add(task)
+    task.add_done_callback(_stream_tasks.discard)
+
+    async def events():
+        while True:
+            try:
+                event, data = await asyncio.wait_for(queue.get(), timeout=15)
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+                continue
+            yield f"event: {event}\ndata: {json.dumps(data)}\n\n"
+            if event in ("done", "error"):
+                return
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def _run_chat(
+    request: ChatRequest,
+    db: AsyncSession,
+    user_id: Optional[int],
+    rag_service: RAGService,
+    on_token: Optional[Callable[[str], Awaitable[None]]] = None,
+    on_status: Optional[Callable[[str], Awaitable[None]]] = None,
+) -> ChatResponse:
     logger.info(
         "Chat query: '%s...' (KB: %s, model: %s, provider: %s)",
         request.question[:50],
@@ -334,6 +401,8 @@ async def chat_query(
             context_window=effective.get("context_window"),
             db=db,
             kb_id=request.knowledge_base_id,
+            on_token=on_token,
+            on_status=on_status,
         )
 
         # 5. Ensure conversation exists (create if needed)

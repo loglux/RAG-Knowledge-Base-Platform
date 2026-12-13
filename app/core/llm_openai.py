@@ -5,7 +5,7 @@ Handles text generation using OpenAI GPT API.
 """
 
 import logging
-from typing import List, Optional
+from typing import AsyncIterator, List, Optional
 
 from tenacity import (
     retry,
@@ -181,6 +181,28 @@ class OpenAILLMService(BaseLLMService):
         except Exception as e:
             logger.error(f"Unexpected error generating text: {e}")
             raise
+
+    async def stream(
+        self,
+        messages: List[Message],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncIterator[str]:
+        model_name = (self.model or "").lower()
+        kwargs = {
+            "model": self.model,
+            "input": [{"role": m.role, "content": m.content} for m in messages],
+            "max_output_tokens": max_tokens or settings.OPENAI_MAX_TOKENS,
+            "stream": True,
+        }
+        if not (model_name.startswith("gpt-5") or model_name.startswith("o")):
+            kwargs["temperature"] = temperature
+
+        async for event in await self.client.responses.create(**kwargs):
+            if event.type == "response.output_text.delta":
+                yield event.delta
+            elif event.type in ("error", "response.failed"):
+                raise RuntimeError(f"OpenAI stream failed: {event}")
 
     async def close(self):
         """Close the OpenAI client."""

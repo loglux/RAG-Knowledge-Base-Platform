@@ -138,6 +138,8 @@ export function ChatPage() {
     conversationsLoading,
     messages,
     isLoading,
+    isStreaming,
+    streamStatus,
     error,
     setError,
     sendMessage,
@@ -1132,10 +1134,10 @@ export function ChatPage() {
                 </div>
 
                 {/* Loading Indicator */}
-                {isLoading && (
+                {isLoading && !isStreaming && (
                   <div className="flex items-center space-x-3 text-gray-400 mt-6">
                     <div className="inline-block animate-spin rounded-full h-5 w-5 border-b-2 border-primary-500"></div>
-                    <span className="text-sm">Thinking...</span>
+                    <span className="text-sm">{streamStatus ?? 'Thinking...'}</span>
                   </div>
                 )}
 

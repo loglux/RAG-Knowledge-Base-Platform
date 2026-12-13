@@ -5,7 +5,7 @@ Uses OpenAI-compatible API with DeepSeek base_url.
 """
 
 import logging
-from typing import List, Optional
+from typing import AsyncIterator, List, Optional
 
 from tenacity import (
     retry,
@@ -125,6 +125,23 @@ class DeepSeekLLMService(BaseLLMService):
         except Exception as e:
             logger.error(f"Unexpected error generating text: {e}")
             raise
+
+    async def stream(
+        self,
+        messages: List[Message],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncIterator[str]:
+        response = await self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": m.role, "content": m.content} for m in messages],
+            max_tokens=min(max_tokens or settings.DEEPSEEK_MAX_TOKENS, 8192),
+            temperature=temperature,
+            stream=True,
+        )
+        async for chunk in response:
+            if chunk.choices and chunk.choices[0].delta.content:
+                yield chunk.choices[0].delta.content
 
     async def close(self):
         await self.client.close()

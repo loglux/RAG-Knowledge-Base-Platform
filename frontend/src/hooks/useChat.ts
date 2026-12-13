@@ -18,6 +18,8 @@ export function useChat(kbId: string) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([])
   const [conversationsLoading, setConversationsLoading] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
+  const [isStreaming, setIsStreaming] = useState(false)
+  const [streamStatus, setStreamStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [forceNewChat, setForceNewChat] = useState(false)
 
@@ -202,6 +204,9 @@ export function useChat(kbId: string) {
       setIsLoading(true)
       setError(null)
 
+      // The partial answer is tied to its own question, so switching chats drops it.
+      let draft: ChatMessage | null = null
+
       try {
         const wasNewConversation = !conversationId
         const request: ChatRequest = {
@@ -239,7 +244,25 @@ export function useChat(kbId: string) {
           context_window: contextExpansion.includes('window') ? contextWindow : undefined,
         }
 
-        const response = await apiClient.chat(request)
+        let text = ''
+        const response = await apiClient.chatStream(request, {
+          onStatus: setStreamStatus,
+          onToken: (piece) => {
+            text += piece
+            const previous = draft
+            const next: ChatMessage = {
+              role: 'assistant',
+              content: text,
+              timestamp: previous?.timestamp ?? new Date().toISOString(),
+            }
+            draft = next
+            setIsStreaming(true)
+            setMessages((prev) => {
+              if (previous) return prev.map((m) => (m === previous ? next : m))
+              return prev.includes(userMessage) ? [...prev, next] : prev
+            })
+          },
+        })
 
         if (response.conversation_id && response.conversation_id !== conversationId) {
           setForceNewChat(false)
@@ -269,7 +292,7 @@ export function useChat(kbId: string) {
         }
 
         setMessages((prev) => {
-          const next = [...prev]
+          const next = prev.filter((m) => m !== draft)
           if (response.user_message_id) {
             for (let i = next.length - 1; i >= 0; i -= 1) {
               if (next[i].role === 'user' && !next[i].id) {
@@ -294,6 +317,8 @@ export function useChat(kbId: string) {
         setMessages((prev) => [...prev, errorChatMessage])
       } finally {
         setIsLoading(false)
+        setIsStreaming(false)
+        setStreamStatus(null)
       }
     },
     [kbId, conversationId, conversationKey, refreshConversations]
@@ -401,6 +426,8 @@ export function useChat(kbId: string) {
     conversationsLoading,
     messages,
     isLoading,
+    isStreaming,
+    streamStatus,
     error,
     setError,
     sendMessage,

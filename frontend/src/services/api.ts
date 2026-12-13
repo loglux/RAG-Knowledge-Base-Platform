@@ -639,6 +639,57 @@ class APIClient {
   }
 
   // Chat
+  async chatStream(
+    data: ChatRequest,
+    handlers: { onToken: (text: string) => void; onStatus: (text: string) => void },
+    isRetry = false
+  ): Promise<ChatResponse> {
+    const token = this.getAccessToken()
+    const response = await fetch(`${this.client.defaults.baseURL}/chat/stream`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(data),
+    })
+
+    if (response.status === 401) {
+      if (!isRetry && (await this.refreshToken().catch(() => false))) {
+        return this.chatStream(data, handlers, true)
+      }
+      this.handleAuthFailure()
+      throw new Error(AUTH_FAILURE_MESSAGE)
+    }
+    if (!response.ok || !response.body) {
+      const body = await response.json().catch(() => null)
+      throw new Error(typeof body?.detail === 'string' ? body.detail : 'An error occurred')
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split('\n\n')
+      buffer = blocks.pop() ?? ''
+      for (const block of blocks) {
+        const event = block.match(/^event: (.*)$/m)?.[1]
+        const raw = block.match(/^data: (.*)$/m)?.[1]
+        if (!event || !raw) continue
+        const payload = JSON.parse(raw)
+        if (event === 'token') handlers.onToken(payload.text)
+        else if (event === 'status') handlers.onStatus(payload.text)
+        else if (event === 'done') return payload as ChatResponse
+        else if (event === 'error') throw new Error(payload.detail)
+      }
+    }
+    throw new Error('Connection lost before the answer was complete')
+  }
+
   async chat(data: ChatRequest): Promise<ChatResponse> {
     const response = await this.client.post<ChatResponse>('/chat/', data)
     return response.data

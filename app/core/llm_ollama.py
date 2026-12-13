@@ -4,8 +4,9 @@ Ollama LLM Service.
 Handles text generation using Ollama API (local models).
 """
 
+import json
 import logging
-from typing import List, Optional
+from typing import AsyncIterator, List, Optional
 
 import httpx
 
@@ -174,6 +175,35 @@ class OllamaLLMService(BaseLLMService):
         except Exception as e:
             logger.error(f"Unexpected error generating text: {e}")
             raise
+
+    async def stream(
+        self,
+        messages: List[Message],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncIterator[str]:
+        options: dict = {"temperature": temperature}
+        if max_tokens:
+            options["num_predict"] = max_tokens
+        payload = {
+            "model": self.model,
+            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "stream": True,
+            "options": options,
+        }
+        async with self.client.stream(
+            "POST", f"{self.base_url}/api/chat", json=payload
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line:
+                    continue
+                data = json.loads(line)
+                if data.get("error"):
+                    raise RuntimeError(f"Ollama stream failed: {data['error']}")
+                text = data.get("message", {}).get("content")
+                if text:
+                    yield text
 
     async def close(self):
         """Close the HTTP client."""

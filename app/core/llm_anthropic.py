@@ -5,7 +5,7 @@ Handles text generation using Anthropic Claude API.
 """
 
 import logging
-from typing import List, Optional
+from typing import AsyncIterator, List, Optional
 
 from tenacity import (
     retry,
@@ -188,6 +188,25 @@ class AnthropicLLMService(BaseLLMService):
         except Exception as e:
             logger.error(f"Unexpected error generating text: {e}")
             raise
+
+    async def stream(
+        self,
+        messages: List[Message],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncIterator[str]:
+        system_message = next((m.content for m in messages if m.role == "system"), None)
+        async with self.client.messages.stream(
+            model=self.model,
+            max_tokens=max_tokens or settings.ANTHROPIC_MAX_TOKENS,
+            temperature=temperature,
+            system=system_message,
+            messages=[
+                {"role": m.role, "content": m.content} for m in messages if m.role != "system"
+            ],
+        ) as response:
+            async for text in response.text_stream:
+                yield text
 
     async def close(self):
         """Close the Anthropic client."""
