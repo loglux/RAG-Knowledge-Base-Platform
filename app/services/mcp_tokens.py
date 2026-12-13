@@ -106,20 +106,28 @@ def create_mcp_refresh_token(
     return token, jti, expires
 
 
-async def list_mcp_tokens(db: AsyncSession) -> List[MCPToken]:
-    result = await db.execute(select(MCPToken).order_by(MCPToken.created_at.desc()))
+async def list_mcp_tokens(db: AsyncSession, admin_user_id: int) -> List[MCPToken]:
+    result = await db.execute(
+        select(MCPToken)
+        .where(MCPToken.admin_user_id == admin_user_id)
+        .order_by(MCPToken.created_at.desc())
+    )
     return list(result.scalars().all())
 
 
-async def list_mcp_refresh_tokens(db: AsyncSession) -> List[MCPRefreshToken]:
-    result = await db.execute(select(MCPRefreshToken).order_by(MCPRefreshToken.created_at.desc()))
+async def list_mcp_refresh_tokens(db: AsyncSession, admin_user_id: int) -> List[MCPRefreshToken]:
+    result = await db.execute(
+        select(MCPRefreshToken)
+        .where(MCPRefreshToken.admin_user_id == admin_user_id)
+        .order_by(MCPRefreshToken.created_at.desc())
+    )
     return list(result.scalars().all())
 
 
-async def revoke_mcp_token(db: AsyncSession, token_id: UUID) -> bool:
+async def revoke_mcp_token(db: AsyncSession, token_id: UUID, admin_user_id: int) -> bool:
     result = await db.execute(select(MCPToken).where(MCPToken.id == token_id))
     token = result.scalar_one_or_none()
-    if not token:
+    if not token or token.admin_user_id != admin_user_id:
         return False
     if token.revoked_at is None:
         token.revoked_at = utcnow()
@@ -127,10 +135,10 @@ async def revoke_mcp_token(db: AsyncSession, token_id: UUID) -> bool:
     return True
 
 
-async def delete_mcp_token(db: AsyncSession, token_id: UUID) -> bool:
+async def delete_mcp_token(db: AsyncSession, token_id: UUID, admin_user_id: int) -> bool:
     result = await db.execute(select(MCPToken).where(MCPToken.id == token_id))
     token = result.scalar_one_or_none()
-    if not token:
+    if not token or token.admin_user_id != admin_user_id:
         return False
     await db.delete(token)
     await db.commit()
@@ -191,10 +199,12 @@ async def store_mcp_refresh_token(
     return record
 
 
-async def revoke_mcp_refresh_token(db: AsyncSession, jti: str) -> bool:
+async def revoke_mcp_refresh_token(
+    db: AsyncSession, jti: str, admin_user_id: Optional[int] = None
+) -> bool:
     result = await db.execute(select(MCPRefreshToken).where(MCPRefreshToken.jti == jti))
     token = result.scalar_one_or_none()
-    if not token:
+    if not token or (admin_user_id is not None and token.admin_user_id != admin_user_id):
         return False
     if token.revoked_at is None:
         token.revoked_at = _utcnow()

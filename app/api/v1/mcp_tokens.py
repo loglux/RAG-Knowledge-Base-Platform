@@ -45,7 +45,7 @@ async def list_tokens(
     db: AsyncSession = Depends(get_db),
     admin_id: int = Depends(get_current_admin_id),
 ):
-    tokens = await list_mcp_tokens(db)
+    tokens = await list_mcp_tokens(db, admin_id)
     return [
         MCPTokenResponse(
             id=t.id,
@@ -92,7 +92,7 @@ async def revoke_token(
     db: AsyncSession = Depends(get_db),
     admin_id: int = Depends(get_current_admin_id),
 ):
-    ok = await revoke_mcp_token(db, token_id)
+    ok = await revoke_mcp_token(db, token_id, admin_id)
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
     return {"status": "revoked", "token_id": str(token_id)}
@@ -104,7 +104,7 @@ async def delete_token(
     db: AsyncSession = Depends(get_db),
     admin_id: int = Depends(get_current_admin_id),
 ):
-    ok = await delete_mcp_token(db, token_id)
+    ok = await delete_mcp_token(db, token_id, admin_id)
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
     return {"status": "deleted", "token_id": str(token_id)}

@@ -32,7 +32,14 @@ async def record_mcp_oauth_event(
     return event
 
 
-async def list_mcp_oauth_events(db: AsyncSession, limit: int = 20) -> Sequence[MCPAuthEvent]:
-    stmt = select(MCPAuthEvent).order_by(MCPAuthEvent.created_at.desc()).limit(limit)
+async def list_mcp_oauth_events(
+    db: AsyncSession, admin_user_id: int, limit: int = 20
+) -> Sequence[MCPAuthEvent]:
+    stmt = (
+        select(MCPAuthEvent)
+        .where((MCPAuthEvent.admin_user_id == admin_user_id) | MCPAuthEvent.admin_user_id.is_(None))
+        .order_by(MCPAuthEvent.created_at.desc())
+        .limit(limit)
+    )
     result = await db.execute(stmt)
     return result.scalars().all()

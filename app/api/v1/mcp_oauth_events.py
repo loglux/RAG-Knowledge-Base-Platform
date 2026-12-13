@@ -32,7 +32,7 @@ async def list_oauth_events(
     db: AsyncSession = Depends(get_db),
     admin_id: int = Depends(get_current_admin_id),
 ):
-    events = await list_mcp_oauth_events(db, limit=limit)
+    events = await list_mcp_oauth_events(db, admin_id, limit=limit)
     if not events:
         return []
 

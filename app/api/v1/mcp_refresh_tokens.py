@@ -29,7 +29,7 @@ async def list_refresh_tokens(
     db: AsyncSession = Depends(get_db),
     admin_id: int = Depends(get_current_admin_id),
 ):
-    tokens = await list_mcp_refresh_tokens(db)
+    tokens = await list_mcp_refresh_tokens(db, admin_id)
     if not tokens:
         return []
 
@@ -58,7 +58,7 @@ async def revoke_refresh_token(
     db: AsyncSession = Depends(get_db),
     admin_id: int = Depends(get_current_admin_id),
 ):
-    ok = await revoke_mcp_refresh_token(db, jti)
+    ok = await revoke_mcp_refresh_token(db, jti, admin_id)
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Refresh token not found")
     return {"status": "revoked", "jti": jti}
