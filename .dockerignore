@@ -61,6 +61,7 @@ tmp/
 uploads/
 frontend/
 scripts/
+backups/
 
 # Test files
 test_*.py
