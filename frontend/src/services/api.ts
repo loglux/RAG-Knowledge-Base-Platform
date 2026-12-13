@@ -32,6 +32,7 @@ import type {
   QASampleUploadResponse,
   QAEvalRun,
   QAEvalRunConfig,
+  TuneStatus,
   QAEvalRunDetail,
   QAGoldCountResponse,
   FeedbackItem,
@@ -534,6 +535,16 @@ class APIClient {
 
   async deleteAllAutoTuneRuns(kbId: string): Promise<void> {
     await this.client.delete(`/knowledge-bases/${kbId}/auto-tune/runs`)
+  }
+
+  async startTune(kbId: string): Promise<TuneStatus> {
+    const response = await this.client.post<TuneStatus>(`/knowledge-bases/${kbId}/auto-tune/tune`)
+    return response.data
+  }
+
+  async getTuneStatus(kbId: string): Promise<TuneStatus> {
+    const response = await this.client.get<TuneStatus>(`/knowledge-bases/${kbId}/auto-tune/tune`)
+    return response.data
   }
 
   async applyEvalRunConfig(kbId: string, runId: string): Promise<Record<string, unknown>> {

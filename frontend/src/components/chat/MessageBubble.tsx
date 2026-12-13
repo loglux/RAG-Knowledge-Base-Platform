@@ -74,7 +74,7 @@ export function MessageBubble({ message, onDelete, showPromptVersion, sourceAnch
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
       <div
-        className={`max-w-3xl rounded-lg px-4 py-3 ${
+        className={`max-w-3xl ${isUser ? '' : 'w-full'} rounded-lg px-4 py-3 ${
           isUser
             ? 'bg-primary-600 text-white'
             : 'bg-gray-800 text-gray-100 border border-gray-700'

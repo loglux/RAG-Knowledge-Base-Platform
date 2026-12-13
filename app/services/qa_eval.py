@@ -288,6 +288,7 @@ class GoldEvalConfig:
     use_mmr: bool = False
     mmr_diversity: float = 0.5
     sample_limit: Optional[int] = None
+    sample_type: str = "gold"
     # Generation-side knobs. The original preset sweep only varied retrieval
     # params; for a KB where retrieval is already near-ceiling, the config
     # differences that matter are on this side instead.
@@ -322,12 +323,13 @@ async def _load_gold_samples(
     db: AsyncSession,
     kb_id,
     sample_limit: Optional[int],
+    sample_type: str = "gold",
 ) -> List[QASample]:
     query = (
         select(QASample)
         .where(
             QASample.knowledge_base_id == kb_id,
-            QASample.sample_type == "gold",
+            QASample.sample_type == sample_type,
         )
         .order_by(QASample.created_at.asc())
     )
@@ -343,7 +345,7 @@ async def run_gold_evaluation_on_run(
     run: QAEvalRun,
     config: GoldEvalConfig,
 ) -> QAEvalRun:
-    samples = await _load_gold_samples(db, kb.id, config.sample_limit)
+    samples = await _load_gold_samples(db, kb.id, config.sample_limit, config.sample_type)
     if not samples:
         raise ValueError("No gold QA samples found for this knowledge base.")
 
@@ -557,7 +559,7 @@ async def create_gold_run(
 ) -> QAEvalRun:
     count_query = select(QASample.id).where(
         QASample.knowledge_base_id == kb.id,
-        QASample.sample_type == "gold",
+        QASample.sample_type == config.sample_type,
     )
     result = await db.execute(count_query)
     total = len(result.scalars().all())
@@ -567,7 +569,7 @@ async def create_gold_run(
 
     run = QAEvalRun(
         knowledge_base_id=kb.id,
-        mode="gold",
+        mode=config.sample_type,
         status="running",
         config_json=json.dumps(asdict(config)),
         sample_count=sample_count,

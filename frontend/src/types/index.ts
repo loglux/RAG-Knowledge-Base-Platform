@@ -703,3 +703,15 @@ export interface KBRetrievalSettingsEnvelope {
   effective: KBRetrievalSettingsEffective
   explain: Record<string, string>
 }
+
+export interface TuneStatus {
+  status: 'idle' | 'running' | 'completed' | 'failed'
+  stage?: string
+  done?: number
+  total?: number
+  error?: string
+  winner?: string
+  applied?: boolean
+  questions?: string
+  scores?: Record<string, number>
+}

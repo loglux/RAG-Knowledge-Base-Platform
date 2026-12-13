@@ -11,6 +11,7 @@ import { DocumentItem } from '../components/documents/DocumentItem'
 import { UrlImportModal } from '../components/documents/UrlImportModal'
 import { LLMSelector } from '../components/chat/LLMSelector'
 import type { KnowledgeBase, AppSettings, QAEvalRun, QAEvalRunDetail, KBRetrievalSettingsEnvelope, KBRetrievalSettingsStored, ChunkingStrategy, FeedbackItem, UrlPreview } from '../types/index'
+import { TunePanel } from '../components/evaluation/TunePanel'
 
 export function KBDetailsPage() {
   const { id } = useParams<{ id: string }>()
@@ -1070,6 +1071,8 @@ export function KBDetailsPage() {
 
         {/* ── Evaluation Tab ── */}
         {mainTab === 'evaluation' && (
+        <>
+        {id && <TunePanel kbId={id} onApplied={() => loadRetrievalSettings(id)} />}
         <div className="card mb-8">
           <div className="flex items-center justify-between mb-4">
             <div>
@@ -1529,6 +1532,7 @@ export function KBDetailsPage() {
             )}
           </div>
         </div>
+        </>
         )}
 
         {/* URL Import Preview Modal */}

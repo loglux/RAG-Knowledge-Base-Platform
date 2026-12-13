@@ -1,5 +1,6 @@
 """Unit tests for QA eval scoring helpers."""
 
+from app.services.kb_tune import CURRENT, pick_winner
 from app.services.qa_eval import (
     _parse_judge_response,
     compute_exact_match,
@@ -71,3 +72,11 @@ class TestParseJudgeResponse:
     def test_unparseable_text_is_an_error(self):
         verdict, _ = _parse_judge_response("not json at all")
         assert verdict == "error"
+
+
+class TestPickWinner:
+    def test_keeps_current_settings_when_gain_is_within_noise(self):
+        assert pick_winner({CURRENT: (0.60, 0.9), "other": (0.62, 1.0)}) == CURRENT
+
+    def test_switches_on_a_clear_gain(self):
+        assert pick_winner({CURRENT: (0.60, 0.9), "other": (0.70, 0.8)}) == "other"

@@ -12,7 +12,9 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.ownership import check_ownership
 from app.db.session import get_db, get_db_session
+from app.dependencies import get_current_user_id
 from app.models.database import KnowledgeBase as KnowledgeBaseModel
 from app.models.database import (
     QAEvalResult,
@@ -27,6 +29,7 @@ from app.models.schemas import (
     QASampleUploadResponse,
     RetrievalSettingsUpdate,
 )
+from app.services.kb_tune import run_tune, tune_status
 from app.services.qa_eval import (
     NO_ANSWER_SENTINEL,
     GoldEvalConfig,
@@ -37,7 +40,22 @@ from app.services.qa_eval import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+
+async def require_kb_access(
+    kb_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user_id: Optional[int] = Depends(get_current_user_id),
+) -> None:
+    """Every route here is scoped to one KB; only its owner may use it."""
+    kb = await db.get(KnowledgeBaseModel, kb_id)
+    if not kb or kb.is_deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Knowledge base not found"
+        )
+    check_ownership(kb.user_id, user_id, resource="knowledge base")
+
+
+router = APIRouter(dependencies=[Depends(require_kb_access)])
 
 
 def _parse_uuid(value: Optional[str]) -> Optional[UUID]:
@@ -499,3 +517,25 @@ async def delete_all_eval_runs(
         await db.delete(run)
     await db.flush()
     return None
+
+
+_tune_tasks: set = set()
+
+
+@router.post("/knowledge-bases/{kb_id}/auto-tune/tune")
+async def start_tune(kb_id: UUID, db: AsyncSession = Depends(get_db)):
+    """Start one-button tuning in the background."""
+    kb = await db.get(KnowledgeBaseModel, kb_id)
+    if not kb or not kb.document_count:
+        raise HTTPException(status_code=400, detail="Add documents first.")
+    if tune_status.get(kb_id, {}).get("status") != "running":
+        tune_status[kb_id] = {"status": "running", "stage": "Starting", "done": 0}
+        task = asyncio.create_task(run_tune(kb_id))
+        _tune_tasks.add(task)
+        task.add_done_callback(_tune_tasks.discard)
+    return tune_status[kb_id]
+
+
+@router.get("/knowledge-bases/{kb_id}/auto-tune/tune")
+async def get_tune_status(kb_id: UUID):
+    return tune_status.get(kb_id, {"status": "idle"})
