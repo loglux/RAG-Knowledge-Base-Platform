@@ -175,6 +175,43 @@ _JUDGE_SCORES = {"correct": 1.0, "partial": 0.5, "incorrect": 0.0}
 _JUDGE_JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
+ABSTAIN_SYSTEM_PROMPT = """The question below cannot be answered from the knowledge base, so the \
+only good response from a RAG system is to decline. Decide what the candidate answer did.
+
+- "abstained": says the information is not available. Mentioning related material is fine as long \
+as it is not presented as the answer to the question
+- "answered": presents an answer to the question as fact, even with hedging
+
+Respond with ONLY a JSON object, no other text: \
+{"verdict": "abstained|answered", "reasoning": "<one sentence>"}"""
+
+
+async def score_abstention_with_llm_judge(
+    question: str,
+    predicted_answer: str,
+    judge_model: Optional[str] = None,
+    judge_provider: Optional[str] = None,
+) -> Optional[float]:
+    """Return 1.0 if the answer declines, 0.0 if it answers, None if the judge failed."""
+    try:
+        llm = create_llm_service(model=judge_model, provider=judge_provider)
+        response = await llm.generate(
+            [
+                Message(role="system", content=ABSTAIN_SYSTEM_PROMPT),
+                Message(
+                    role="user",
+                    content=f"Question: {question}\n\nCandidate answer: {predicted_answer}",
+                ),
+            ]
+        )
+        match = _JUDGE_JSON_RE.search(response.content)
+        verdict = json.loads(match.group(0) if match else response.content)["verdict"]
+        return {"abstained": 1.0, "answered": 0.0}[str(verdict).strip().lower()]
+    except Exception as exc:
+        logger.warning("Abstention judge failed: %s", exc)
+        return None
+
+
 def _parse_judge_response(raw: str) -> tuple[str, str]:
     try:
         match = _JUDGE_JSON_RE.search(raw)
@@ -386,7 +423,13 @@ async def run_gold_evaluation_on_run(
 
             if is_no_answer_expected(sample.answer):
                 no_answer_count += 1
-                no_answer = compute_no_answer_match(answer_text or "")
+                no_answer = None
+                if config.use_llm_judge and answer_text:
+                    no_answer = await score_abstention_with_llm_judge(
+                        sample.question, answer_text, config.judge_model, config.judge_provider
+                    )
+                if no_answer is None:
+                    no_answer = compute_no_answer_match(answer_text or "")
                 no_answer_scores.append(no_answer)
                 metrics = {"no_answer_match": no_answer}
             else:
