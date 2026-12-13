@@ -525,3 +525,7 @@ docker/        # Docker assets
 ## Status
 
 This project is actively used and evolving. If you want to adapt it to a new domain or provider, the API layer and retrieval engine are designed to be modular.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE).
