@@ -84,6 +84,9 @@ class MCPAuthMiddleware(BaseHTTPMiddleware):
 
 class MCPAcceptMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next) -> Response:
+        # Whitespace around a field value is not part of it (RFC 9110 §5.5); the
+        # HTTP parser leaves it in, and the SDK compares MCP headers verbatim.
+        request.scope["headers"] = [(k, v.strip(b" \t")) for k, v in request.scope["headers"]]
         accept = request.headers.get("accept")
         if accept is None:
             normalized = ""

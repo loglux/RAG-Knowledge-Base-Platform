@@ -363,3 +363,70 @@ async def test_tools_over_http(oauth, monkeypatch):
         admin.is_active = False
         await db.commit()
         assert (await client.post("/", json=LIST_TOOLS, headers=auth)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_whitespace_around_mcp_headers_is_ignored(oauth, monkeypatch):
+    _, db, admin, _ = oauth
+    await _set(db, "mcp_auth_mode", "bearer")
+    monkeypatch.setattr(settings, "MCP_TOOLS_ENABLED", ["list_knowledge_bases"])
+    _, token = await create_mcp_token(db, admin.id, name="t")
+    revision = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": revision,
+        "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    async with mcp_client() as client:
+        response = await client.post(
+            "/",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "list_knowledge_bases", "arguments": {}, "_meta": meta},
+            },
+            headers={
+                "authorization": f"Bearer {token}",
+                "mcp-protocol-version": revision,
+                "mcp-method": "tools/call",
+                "mcp-name": "  list_knowledge_bases  ",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["result"]["isError"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision", ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"])
+async def test_handshake_revisions(oauth, monkeypatch, revision):
+    """Revisions before 2026-07-28: initialize, list the tools, call one."""
+    _, db, admin, _ = oauth
+    await _set(db, "mcp_auth_mode", "bearer")
+    monkeypatch.setattr(settings, "MCP_TOOLS_ENABLED", ["list_knowledge_bases"])
+    _, token = await create_mcp_token(db, admin.id, name="t")
+    auth = {"authorization": f"Bearer {token}"}
+
+    async with mcp_client() as client:
+
+        async def rpc(method, params, headers):
+            body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            response = await client.post("/", json=body, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()["result"]
+
+        hello = await rpc(
+            "initialize",
+            {
+                "protocolVersion": revision,
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "0"},
+            },
+            auth,
+        )
+        assert hello["protocolVersion"] == revision
+        headers = dict(auth, **{"mcp-protocol-version": revision})
+        tools = await rpc("tools/list", {}, headers)
+        assert [tool["name"] for tool in tools["tools"]] == ["list_knowledge_bases"]
+        called = await rpc("tools/call", {"name": "list_knowledge_bases", "arguments": {}}, headers)
+        assert called["isError"] is False

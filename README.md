@@ -251,6 +251,31 @@ MCP tools (`rag_query`, `retrieve_chunks`) support the same filter via `options.
 
 Pagination note: list endpoints accept `page` and `page_size` (default 10, max 100).
 
+## MCP server
+
+The API serves an MCP endpoint at `/mcp` (Streamable HTTP) with tools for querying and managing
+knowledge bases. Enable it and choose the tools in **Settings → MCP**.
+
+**Protocol revisions**, over Streamable HTTP: `2026-07-28`, `2025-11-25`, `2025-06-18`,
+`2025-03-26` and `2024-11-05`. The first two are verified with the official conformance suite, which
+has no requirement set for the older ones; those are covered by the project's own tests. The
+deprecated HTTP+SSE transport is not offered.
+
+**Authorization**, one of two modes:
+
+- **Bearer**: an admin creates a token in the UI and gives it to the client.
+- **OAuth 2.1**: authorization code with PKCE and resource indicators, rotating refresh tokens.
+  Set the **public base URL** first; it is the issuer and the audience of the tokens. Clients can
+  identify themselves with a Client ID Metadata Document or register at `/register`. Turn off
+  **Let clients register themselves** to accept only the client IDs and redirect addresses set
+  through the system settings API.
+
+A client only sees the knowledge bases of the admin who authorized it. Disabling an admin ends
+their MCP access.
+
+Behind your own reverse proxy, route `/mcp`, `/authorize`, `/token`, `/register` and
+`/.well-known/` to the API.
+
 ## Windowed Retrieval (Context Expansion)
 
 You can expand retrieval context by including neighboring chunks from the same document.

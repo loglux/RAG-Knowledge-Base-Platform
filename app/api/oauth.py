@@ -34,7 +34,7 @@ from app.mcp.urls import (
     resource_url,
     same_resource,
 )
-from app.models.database import AdminUser, MCPAuthCode
+from app.models.database import AdminUser, MCPAuthCode, MCPRefreshToken
 from app.services.mcp_clients import (
     ClientError,
     OAuthClient,
@@ -388,7 +388,16 @@ async def _refresh(
     if not await is_active_admin(db, admin_id):
         return _error("invalid_grant", "The account is disabled")
 
-    record.revoked_at = utcnow()
+    # One rotation per token, even for two requests arriving together.
+    claimed = await db.execute(
+        update(MCPRefreshToken)
+        .where(MCPRefreshToken.id == record.id, MCPRefreshToken.revoked_at.is_(None))
+        .values(revoked_at=utcnow())
+        .returning(MCPRefreshToken.id)
+    )
+    if claimed.scalar_one_or_none() is None:
+        await revoke_mcp_token_family(db, family_id)
+        return _error("invalid_grant", "Refresh token already used")
     response = await _issue_tokens(db, admin_id, client_id, resource, family_id)
     await _record(db, request, "refresh", admin_id, client_id)
     return response
