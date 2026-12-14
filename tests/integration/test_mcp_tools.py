@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from fastmcp.exceptions import ToolError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -32,7 +33,10 @@ def _text(result) -> str:
 
 
 async def _call(mcp_app, tool_name: str, **kwargs) -> str:
-    result = await mcp_app.call_tool(tool_name, kwargs)
+    try:
+        result = await mcp_app.call_tool(tool_name, kwargs)
+    except ToolError as exc:  # sent to clients as a result with isError: true
+        return f"Error: {exc}"
     return _text(result)
 
 

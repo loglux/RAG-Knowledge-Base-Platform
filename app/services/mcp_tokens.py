@@ -7,11 +7,11 @@ from typing import List, Optional
 from uuid import UUID, uuid4
 
 from jose import JWTError, jwt
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.database import MCPRefreshToken, MCPToken
+from app.models.database import AdminUser, MCPRefreshToken, MCPToken
 from app.utils.time import utcnow
 
 MCP_TOKEN_TYPE = "mcp"
@@ -70,8 +70,18 @@ def _utcnow() -> datetime:
     return utcnow()
 
 
+async def is_active_admin(db: AsyncSession, admin_user_id: int) -> bool:
+    """A disabled or deleted admin keeps no access, whatever tokens they hold."""
+    result = await db.execute(select(AdminUser.is_active).where(AdminUser.id == admin_user_id))
+    return bool(result.scalar_one_or_none())
+
+
 def create_mcp_access_token(
-    admin_id: int, expires_in_minutes: Optional[int] = None
+    admin_id: int,
+    expires_in_minutes: Optional[int] = None,
+    *,
+    resource: str,
+    family_id: str,
 ) -> tuple[str, int]:
     if expires_in_minutes is None:
         raise ValueError("MCP access token TTL is not configured")
@@ -80,6 +90,9 @@ def create_mcp_access_token(
     payload = {
         "sub": str(admin_id),
         "type": MCP_ACCESS_TOKEN_TYPE,
+        "aud": resource,
+        "fam": family_id,
+        "jti": str(uuid4()),
         "exp": expires,
         "iat": _utcnow(),
     }
@@ -163,22 +176,39 @@ async def verify_mcp_token(db: AsyncSession, token: str) -> Optional[MCPToken]:
         return None
     if record.expires_at and record.expires_at <= utcnow():
         return None
+    if not await is_active_admin(db, record.admin_user_id):
+        return None
     record.last_used_at = utcnow()
     await db.commit()
     return record
 
 
-async def verify_mcp_access_token(token: str) -> Optional[SimpleNamespace]:
+async def verify_mcp_access_token(
+    db: AsyncSession, token: str, resource: str
+) -> Optional[SimpleNamespace]:
+    """An OAuth access token: issued for this server, its grant still alive."""
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        if payload.get("type") != MCP_ACCESS_TOKEN_TYPE:
-            return None
-        admin_id = payload.get("sub")
-        if not admin_id:
-            return None
-        return SimpleNamespace(admin_user_id=int(admin_id))
+        payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[settings.ALGORITHM],
+            audience=resource,
+            options={"require_aud": True, "require_exp": True},
+        )
     except JWTError:
         return None
+    admin_id, family_id = payload.get("sub"), payload.get("fam")
+    if payload.get("type") != MCP_ACCESS_TOKEN_TYPE or not admin_id or not family_id:
+        return None
+    # The grant lives as long as it has a refresh token that was not revoked.
+    alive = await db.execute(
+        select(MCPRefreshToken.id)
+        .where(MCPRefreshToken.family_id == family_id, MCPRefreshToken.revoked_at.is_(None))
+        .limit(1)
+    )
+    if alive.scalar_one_or_none() is None or not await is_active_admin(db, int(admin_id)):
+        return None
+    return SimpleNamespace(admin_user_id=int(admin_id))
 
 
 async def store_mcp_refresh_token(
@@ -186,10 +216,17 @@ async def store_mcp_refresh_token(
     admin_user_id: int,
     jti: str,
     expires_at: datetime,
+    *,
+    client_id: str,
+    resource: str,
+    family_id: str,
 ) -> MCPRefreshToken:
     record = MCPRefreshToken(
         admin_user_id=admin_user_id,
         jti=jti,
+        client_id=client_id,
+        resource=resource,
+        family_id=family_id,
         expires_at=expires_at,
         created_at=_utcnow(),
     )
@@ -212,21 +249,26 @@ async def revoke_mcp_refresh_token(
     return True
 
 
-async def validate_mcp_refresh_token(db: AsyncSession, token: str) -> Optional[tuple[int, str]]:
+async def revoke_mcp_token_family(db: AsyncSession, family_id: str) -> None:
+    """End a grant: every refresh token of it, and with them its access tokens."""
+    await db.execute(
+        update(MCPRefreshToken)
+        .where(MCPRefreshToken.family_id == family_id, MCPRefreshToken.revoked_at.is_(None))
+        .values(revoked_at=_utcnow())
+    )
+    await db.commit()
+
+
+async def find_mcp_refresh_token(db: AsyncSession, token: str) -> Optional[MCPRefreshToken]:
+    """The stored record of a genuine, unexpired refresh token - revoked or not."""
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
     except JWTError:
         return None
-    if payload.get("type") != MCP_REFRESH_TOKEN_TYPE:
+    if payload.get("type") != MCP_REFRESH_TOKEN_TYPE or not payload.get("jti"):
         return None
-    admin_id = payload.get("sub")
-    jti = payload.get("jti")
-    if not admin_id or not jti:
-        return None
-    result = await db.execute(select(MCPRefreshToken).where(MCPRefreshToken.jti == jti))
+    result = await db.execute(select(MCPRefreshToken).where(MCPRefreshToken.jti == payload["jti"]))
     record = result.scalar_one_or_none()
-    if not record or record.revoked_at is not None:
+    if not record or record.expires_at <= _utcnow():
         return None
-    if record.expires_at <= _utcnow():
-        return None
-    return int(admin_id), jti
+    return record

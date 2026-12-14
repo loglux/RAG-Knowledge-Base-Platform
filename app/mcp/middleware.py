@@ -1,5 +1,7 @@
 """MCP authentication middleware."""
 
+from typing import Optional
+
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -7,6 +9,7 @@ from starlette.responses import JSONResponse, Response
 from app.config import settings
 from app.core.system_settings import SystemSettingsManager
 from app.db.session import get_db_session
+from app.mcp.urls import origin_allowed, public_base_url, resource_metadata_url, resource_url
 from app.services.mcp_tokens import verify_mcp_access_token, verify_mcp_token
 
 
@@ -26,28 +29,54 @@ async def _get_mcp_auth_mode() -> str:
     return str(raw).strip().lower()
 
 
+def _unauthorized(base_url: Optional[str], token_presented: bool) -> Response:
+    """401 with the challenge that tells an OAuth client where to start."""
+    params = []
+    if token_presented:
+        params.append('error="invalid_token"')
+    if base_url:
+        params.append(f'resource_metadata="{resource_metadata_url(base_url)}"')
+    challenge = "Bearer " + ", ".join(params) if params else "Bearer"
+    return JSONResponse(
+        {"detail": "Unauthorized"}, status_code=401, headers={"WWW-Authenticate": challenge}
+    )
+
+
 class MCPAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next) -> Response:
         if not await _get_mcp_enabled():
             return JSONResponse({"detail": "MCP endpoint is disabled"}, status_code=404)
 
-        auth_header = request.headers.get("authorization", "")
-        if not auth_header.lower().startswith("bearer "):
-            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-
-        token = auth_header.split(" ", 1)[1].strip()
-        if not token:
-            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-
-        mode = await _get_mcp_auth_mode()
-        if mode == "bearer":
+        origin = request.headers.get("origin")
+        if origin:
             async with get_db_session() as db:
+                if not await origin_allowed(db, origin):
+                    return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
+
+        oauth = await _get_mcp_auth_mode() == "oauth2"
+        base_url = None
+        if oauth:
+            async with get_db_session() as db:
+                base_url = await public_base_url(db, request)
+
+        auth_header = request.headers.get("authorization", "")
+        scheme, _, token = auth_header.partition(" ")
+        token = token.strip()
+        if scheme.lower() != "bearer" or not token:
+            return _unauthorized(base_url, token_presented=False)
+
+        async with get_db_session() as db:
+            if oauth:
+                record = (
+                    await verify_mcp_access_token(db, token, resource_url(base_url))
+                    if base_url
+                    else None
+                )
+            else:
                 record = await verify_mcp_token(db, token)
-        else:
-            record = await verify_mcp_access_token(token)
 
         if record is None:
-            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+            return _unauthorized(base_url, token_presented=True)
 
         request.state.mcp_admin_id = record.admin_user_id
         return await call_next(request)

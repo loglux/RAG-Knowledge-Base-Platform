@@ -43,7 +43,6 @@ import type {
   MCPTokenCreateResponse,
   MCPRefreshToken,
   MCPOAuthEvent,
-  OAuthTokenResponse,
   KBRetrievalSettingsStored,
   KBRetrievalSettingsEnvelope,
   AdminInvite,
@@ -879,16 +878,6 @@ class APIClient {
 
   async revokeMcpRefreshToken(jti: string): Promise<void> {
     await this.client.delete(`/mcp-refresh-tokens/${jti}`)
-  }
-
-  async createMcpOAuthToken(payload: { username: string; password: string }): Promise<OAuthTokenResponse> {
-    const params = new URLSearchParams()
-    params.set('grant_type', 'password')
-    params.set('username', payload.username)
-    params.set('password', payload.password)
-
-    const response = await this.oauthClient.post<OAuthTokenResponse>('/oauth/token', params)
-    return response.data
   }
 
   async revokeMcpToken(tokenId: string): Promise<{ status: string; token_id: string }> {

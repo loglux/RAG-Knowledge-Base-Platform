@@ -7,7 +7,6 @@ from fastapi import FastAPI
 from starlette.routing import BaseRoute, Mount
 
 from app.config import settings
-from app.mcp.middleware import MCPAcceptMiddleware, MCPAuthMiddleware
 from app.mcp.server import get_mcp_app
 
 logger = logging.getLogger(__name__)
@@ -37,14 +36,6 @@ async def reload_mcp_routes(app: FastAPI) -> None:
     if mcp_app is None:
         logger.warning("MCP app is not available; skipping reload.")
         return
-
-    try:
-        mcp_app.add_middleware(MCPAcceptMiddleware)
-        mcp_app.add_middleware(MCPAuthMiddleware)
-        if hasattr(mcp_app, "router"):
-            mcp_app.router.redirect_slashes = False
-    except Exception as exc:
-        logger.warning("Failed to configure MCP middleware: %s", exc)
 
     mount_path = _normalize_mount_path()
 

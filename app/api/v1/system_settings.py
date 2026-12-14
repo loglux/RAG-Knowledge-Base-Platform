@@ -61,8 +61,9 @@ class SystemSettingsResponse(BaseModel):
     mcp_public_base_url: Optional[str] = Field(None, description="Public base URL for MCP")
     mcp_default_kb_id: Optional[str] = Field(None, description="Default KB for MCP tools")
     mcp_tools_enabled: Optional[list[str]] = Field(None, description="Enabled MCP tools")
-    mcp_auth_mode: Optional[str] = Field(
-        None, description="MCP auth mode (bearer | refresh | oauth2)"
+    mcp_auth_mode: Optional[str] = Field(None, description="MCP auth mode (bearer | oauth2)")
+    mcp_oauth_open_registration: Optional[bool] = Field(
+        None, description="Let unknown OAuth clients register themselves"
     )
     mcp_access_token_ttl_minutes: Optional[int] = Field(
         None, description="MCP OAuth access token TTL (minutes)"
@@ -104,8 +105,9 @@ class SystemSettingsUpdate(BaseModel):
     mcp_public_base_url: Optional[str] = Field(None, description="Public base URL for MCP")
     mcp_default_kb_id: Optional[str] = Field(None, description="Default KB for MCP tools")
     mcp_tools_enabled: Optional[list[str]] = Field(None, description="Enabled MCP tools")
-    mcp_auth_mode: Optional[str] = Field(
-        None, description="MCP auth mode (bearer | refresh | oauth2)"
+    mcp_auth_mode: Optional[str] = Field(None, description="MCP auth mode (bearer | oauth2)")
+    mcp_oauth_open_registration: Optional[bool] = Field(
+        None, description="Let unknown OAuth clients register themselves"
     )
     mcp_access_token_ttl_minutes: Optional[int] = Field(
         None, description="MCP OAuth access token TTL (minutes)"
@@ -231,6 +233,10 @@ async def get_system_settings(db: AsyncSession = Depends(get_db)):
                 if settings_dict.get("mcp_refresh_token_ttl_days") is not None
                 else None
             ),
+            mcp_oauth_open_registration=str(
+                settings_dict.get("mcp_oauth_open_registration") or "true"
+            ).lower()
+            == "true",
             mcp_oauth_allowed_redirect_uris=_coerce_list(
                 settings_dict.get("mcp_oauth_allowed_redirect_uris")
             ),
@@ -403,12 +409,26 @@ async def update_system_settings(
             mcp_updated = True
 
         if payload.mcp_auth_mode is not None:
+            if payload.mcp_auth_mode not in {"bearer", "oauth2"}:
+                raise HTTPException(status_code=400, detail="mcp_auth_mode: bearer or oauth2")
             await SystemSettingsManager.save_setting(
                 db=db,
                 key="mcp_auth_mode",
                 value=payload.mcp_auth_mode,
                 category="mcp",
-                description="MCP auth mode (bearer | refresh | oauth2)",
+                description="MCP auth mode (bearer | oauth2)",
+                is_encrypted=False,
+            )
+            updated_count += 1
+            mcp_updated = True
+
+        if payload.mcp_oauth_open_registration is not None:
+            await SystemSettingsManager.save_setting(
+                db=db,
+                key="mcp_oauth_open_registration",
+                value="true" if payload.mcp_oauth_open_registration else "false",
+                category="mcp",
+                description="Let unknown OAuth clients register themselves",
                 is_encrypted=False,
             )
             updated_count += 1

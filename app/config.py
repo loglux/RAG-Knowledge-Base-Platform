@@ -193,9 +193,7 @@ class Settings(BaseSettings):
         ],
         description="Enabled MCP tool names",
     )
-    MCP_AUTH_MODE: str = Field(
-        default="bearer", description="MCP auth mode: bearer | refresh | oauth2"
-    )
+    MCP_AUTH_MODE: str = Field(default="bearer", description="MCP auth mode: bearer | oauth2")
 
     @field_validator("MCP_TOOLS_ENABLED", mode="before")
     @classmethod

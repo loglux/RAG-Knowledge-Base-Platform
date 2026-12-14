@@ -18,7 +18,6 @@ import type {
   MCPToken,
   MCPRefreshToken,
   MCPOAuthEvent,
-  OAuthTokenResponse,
   AdminInvite,
   AdminInviteCreateResponse
 } from '../types/index'
@@ -163,18 +162,15 @@ export function SettingsPage() {
   const [mcpPublicBaseUrl, setMcpPublicBaseUrl] = useState('')
   const [mcpDefaultKbId, setMcpDefaultKbId] = useState('')
   const [mcpToolsEnabled, setMcpToolsEnabled] = useState<string[]>(MCP_TOOL_OPTIONS.map((t) => t.id))
-  const [mcpAuthMode, setMcpAuthMode] = useState<'bearer' | 'refresh' | 'oauth2'>('bearer')
+  const [mcpAuthMode, setMcpAuthMode] = useState<'bearer' | 'oauth2'>('bearer')
   const [mcpTokens, setMcpTokens] = useState<MCPToken[]>([])
   const [mcpTokenName, setMcpTokenName] = useState('')
   const [mcpTokenTTL, setMcpTokenTTL] = useState<number | ''>('')
   const [mcpCreatedToken, setMcpCreatedToken] = useState<string | null>(null)
   const [mcpAccessTokenTtlMinutes, setMcpAccessTokenTtlMinutes] = useState<number | ''>('')
   const [mcpRefreshTokenTtlDays, setMcpRefreshTokenTtlDays] = useState<number | ''>('')
+  const [mcpOpenRegistration, setMcpOpenRegistration] = useState(true)
   const [mcpRefreshTokens, setMcpRefreshTokens] = useState<MCPRefreshToken[]>([])
-  const [mcpOAuthUsername, setMcpOAuthUsername] = useState('')
-  const [mcpOAuthPassword, setMcpOAuthPassword] = useState('')
-  const [mcpOAuthIssued, setMcpOAuthIssued] = useState<OAuthTokenResponse | null>(null)
-  const [mcpOAuthLoading, setMcpOAuthLoading] = useState(false)
   const [mcpOAuthEvents, setMcpOAuthEvents] = useState<MCPOAuthEvent[]>([])
   const [mcpOAuthEventsLimit, setMcpOAuthEventsLimit] = useState(20)
   const [mcpOAuthEventsFilter, setMcpOAuthEventsFilter] = useState('all')
@@ -310,9 +306,12 @@ export function SettingsPage() {
       if (systemSettings.mcp_tools_enabled && Array.isArray(systemSettings.mcp_tools_enabled)) {
         setMcpToolsEnabled(systemSettings.mcp_tools_enabled)
       }
+      if (typeof systemSettings.mcp_oauth_open_registration === 'boolean') {
+        setMcpOpenRegistration(systemSettings.mcp_oauth_open_registration)
+      }
       if (systemSettings.mcp_auth_mode) {
         const mode = String(systemSettings.mcp_auth_mode).toLowerCase()
-        if (mode === 'bearer' || mode === 'refresh' || mode === 'oauth2') {
+        if (mode === 'bearer' || mode === 'oauth2') {
           setMcpAuthMode(mode)
         }
       }
@@ -427,6 +426,7 @@ export function SettingsPage() {
         mcp_default_kb_id: mcpDefaultKbId || null,
         mcp_tools_enabled: mcpToolsEnabled,
         mcp_auth_mode: mcpAuthMode,
+        mcp_oauth_open_registration: mcpOpenRegistration,
       }
       if (mcpAccessTokenTtlMinutes !== '') {
         payload.mcp_access_token_ttl_minutes = Number(mcpAccessTokenTtlMinutes)
@@ -465,32 +465,6 @@ export function SettingsPage() {
       setError(err instanceof Error ? err.message : 'Failed to create MCP token')
     } finally {
       setSaving(false)
-    }
-  }
-
-  const handleIssueOAuthToken = async () => {
-    if (!mcpOAuthUsername.trim() || !mcpOAuthPassword) {
-      setError('Enter username and password to issue OAuth tokens')
-      return
-    }
-    try {
-      setMcpOAuthLoading(true)
-      setError(null)
-      setSuccess(null)
-      setMcpOAuthIssued(null)
-      const result = await apiClient.createMcpOAuthToken({
-        username: mcpOAuthUsername.trim(),
-        password: mcpOAuthPassword,
-      })
-      setMcpOAuthIssued(result)
-      setMcpOAuthPassword('')
-      await loadMcpRefreshTokens()
-      setSuccess('OAuth tokens issued')
-      setTimeout(() => setSuccess(null), 3000)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to issue OAuth tokens')
-    } finally {
-      setMcpOAuthLoading(false)
     }
   }
 
@@ -1381,19 +1355,14 @@ export function SettingsPage() {
             mcpRefreshTokenTtlDays={mcpRefreshTokenTtlDays}
             setMcpRefreshTokenTtlDays={setMcpRefreshTokenTtlDays}
             mcpRefreshTokens={mcpRefreshTokens}
-            mcpOAuthUsername={mcpOAuthUsername}
-            setMcpOAuthUsername={setMcpOAuthUsername}
-            mcpOAuthPassword={mcpOAuthPassword}
-            setMcpOAuthPassword={setMcpOAuthPassword}
-            mcpOAuthIssued={mcpOAuthIssued}
+            mcpOpenRegistration={mcpOpenRegistration}
+            setMcpOpenRegistration={setMcpOpenRegistration}
             onSave={handleSaveMcpSettings}
             onCreateToken={handleCreateMcpToken}
             onRevokeToken={handleRevokeMcpToken}
             onDeleteToken={handleDeleteMcpToken}
-            onIssueOAuthToken={handleIssueOAuthToken}
             onRevokeRefreshToken={handleRevokeRefreshToken}
             saving={saving}
-            oauthLoading={mcpOAuthLoading}
             mcpOAuthEvents={mcpOAuthEvents}
             mcpOAuthEventsLimit={mcpOAuthEventsLimit}
             setMcpOAuthEventsLimit={setMcpOAuthEventsLimit}
@@ -1470,8 +1439,8 @@ type MCPSettingsTabProps = {
   setMcpDefaultKbId: (value: string) => void
   mcpToolsEnabled: string[]
   setMcpToolsEnabled: (value: string[]) => void
-  mcpAuthMode: 'bearer' | 'refresh' | 'oauth2'
-  setMcpAuthMode: (value: 'bearer' | 'refresh' | 'oauth2') => void
+  mcpAuthMode: 'bearer' | 'oauth2'
+  setMcpAuthMode: (value: 'bearer' | 'oauth2') => void
   mcpTokens: MCPToken[]
   mcpTokenName: string
   setMcpTokenName: (value: string) => void
@@ -1484,11 +1453,8 @@ type MCPSettingsTabProps = {
   mcpRefreshTokenTtlDays: number | ''
   setMcpRefreshTokenTtlDays: (value: number | '') => void
   mcpRefreshTokens: MCPRefreshToken[]
-  mcpOAuthUsername: string
-  setMcpOAuthUsername: (value: string) => void
-  mcpOAuthPassword: string
-  setMcpOAuthPassword: (value: string) => void
-  mcpOAuthIssued: OAuthTokenResponse | null
+  mcpOpenRegistration: boolean
+  setMcpOpenRegistration: (value: boolean) => void
   mcpOAuthEvents: MCPOAuthEvent[]
   mcpOAuthEventsLimit: number
   setMcpOAuthEventsLimit: (value: number) => void
@@ -1499,10 +1465,8 @@ type MCPSettingsTabProps = {
   onCreateToken: () => void
   onRevokeToken: (tokenId: string) => void
   onDeleteToken: (tokenId: string) => void
-  onIssueOAuthToken: () => void
   onRevokeRefreshToken: (jti: string) => void
   saving: boolean
-  oauthLoading: boolean
 }
 
 function MCPSettingsTab(props: MCPSettingsTabProps) {
@@ -1531,11 +1495,8 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
     mcpRefreshTokenTtlDays,
     setMcpRefreshTokenTtlDays,
     mcpRefreshTokens,
-    mcpOAuthUsername,
-    setMcpOAuthUsername,
-    mcpOAuthPassword,
-    setMcpOAuthPassword,
-    mcpOAuthIssued,
+    mcpOpenRegistration,
+    setMcpOpenRegistration,
     mcpOAuthEvents,
     mcpOAuthEventsLimit,
     setMcpOAuthEventsLimit,
@@ -1546,10 +1507,8 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
     onCreateToken,
     onRevokeToken,
     onDeleteToken,
-    onIssueOAuthToken,
     onRevokeRefreshToken,
     saving,
-    oauthLoading,
   } = props
   const [copySuccess, setCopySuccess] = useState<string | null>(null)
 
@@ -1576,31 +1535,6 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
       } else {
         const textarea = document.createElement('textarea')
         textarea.value = mcpCreatedToken
-        textarea.style.position = 'fixed'
-        textarea.style.top = '0'
-        textarea.style.left = '0'
-        textarea.style.opacity = '0'
-        document.body.appendChild(textarea)
-        textarea.focus()
-        textarea.select()
-        document.execCommand('copy')
-        document.body.removeChild(textarea)
-      }
-      setCopySuccess('Copied')
-      setTimeout(() => setCopySuccess(null), 2000)
-    } catch {
-      setCopySuccess('Copy failed')
-      setTimeout(() => setCopySuccess(null), 2000)
-    }
-  }
-
-  const handleCopyValue = async (value: string) => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(value)
-      } else {
-        const textarea = document.createElement('textarea')
-        textarea.value = value
         textarea.style.position = 'fixed'
         textarea.style.top = '0'
         textarea.style.left = '0'
@@ -1689,10 +1623,9 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
 
         <div className="pt-2 space-y-2">
           <div className="text-sm font-medium text-gray-300">MCP Auth Mode</div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {[
               { value: 'bearer', label: 'Bearer', help: 'Static MCP tokens (AuthMCP).' },
-              { value: 'refresh', label: 'Refresh Token', help: 'Access + refresh tokens (AuthMCP).' },
               { value: 'oauth2', label: 'OAuth2 PKCE', help: 'Direct clients with authorization code flow.' },
             ].map((mode) => (
               <label key={mode.value} className="flex items-start gap-2 text-gray-300">
@@ -1701,7 +1634,7 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
                   name="mcpAuthMode"
                   value={mode.value}
                   checked={mcpAuthMode === mode.value}
-                  onChange={() => setMcpAuthMode(mode.value as 'bearer' | 'refresh' | 'oauth2')}
+                  onChange={() => setMcpAuthMode(mode.value as 'bearer' | 'oauth2')}
                 />
                 <span className="flex flex-col">
                   <span className="font-medium">{mode.label}</span>
@@ -1802,110 +1735,6 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
         </div>
       )}
 
-      {mcpAuthMode === 'refresh' && (
-        <div className="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
-        <div>
-          <h3 className="text-lg font-semibold text-gray-100">OAuth (Gateway)</h3>
-          <p className="text-sm text-gray-400">
-            Issue access + refresh tokens for AuthMCP Gateway using an admin account.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <Field label="Access TTL (minutes)">
-            <Input
-              type="number"
-              min={1}
-              placeholder="e.g. 30"
-              value={mcpAccessTokenTtlMinutes}
-              onChange={(e) => setMcpAccessTokenTtlMinutes(e.target.value === '' ? '' : Number(e.target.value))}
-            />
-          </Field>
-          <Field label="Refresh TTL (days)">
-            <Input
-              type="number"
-              min={1}
-              placeholder="e.g. 30"
-              value={mcpRefreshTokenTtlDays}
-              onChange={(e) => setMcpRefreshTokenTtlDays(e.target.value === '' ? '' : Number(e.target.value))}
-            />
-          </Field>
-        </div>
-        <p className="text-xs text-gray-400">
-          Applies to newly issued OAuth tokens. Save with <span className="text-gray-200">Save MCP Settings</span> above.
-        </p>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <Input
-            type="text"
-            fullWidth={false}
-            placeholder="Admin username"
-            value={mcpOAuthUsername}
-            onChange={(e) => setMcpOAuthUsername(e.target.value)}
-          />
-          <Input
-            type="password"
-            fullWidth={false}
-            placeholder="Admin password"
-            value={mcpOAuthPassword}
-            onChange={(e) => setMcpOAuthPassword(e.target.value)}
-          />
-          <Button variant="primary" onClick={onIssueOAuthToken} disabled={oauthLoading}>
-            {oauthLoading ? 'Issuing...' : 'Issue OAuth Tokens'}
-          </Button>
-        </div>
-
-        {mcpOAuthIssued && (
-          <div className="bg-gray-900 rounded-lg p-4 border border-gray-700 space-y-3">
-            <div className="text-sm text-gray-300">
-              Access token (expires in {mcpOAuthIssued.expires_in}s)
-            </div>
-            <div className="font-mono text-xs text-gray-100 break-all">{mcpOAuthIssued.access_token}</div>
-            <div className="flex gap-2">
-              <Button variant="secondary" onClick={() => handleCopyValue(mcpOAuthIssued.access_token)}>
-                Copy access
-              </Button>
-              {copySuccess && <span className="text-xs text-gray-400 self-center">{copySuccess}</span>}
-            </div>
-            {mcpOAuthIssued.refresh_token && (
-              <>
-                <div className="text-sm text-gray-300">Refresh token</div>
-                <div className="font-mono text-xs text-gray-100 break-all">{mcpOAuthIssued.refresh_token}</div>
-                <div className="flex gap-2">
-                  <Button variant="secondary" onClick={() => handleCopyValue(mcpOAuthIssued.refresh_token || '')}>
-                    Copy refresh
-                  </Button>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        <div className="space-y-2">
-          <div className="text-sm font-medium text-gray-200">Refresh Tokens</div>
-          {mcpRefreshTokens.length === 0 && (
-            <div className="text-sm text-gray-400">No refresh tokens yet</div>
-          )}
-          {mcpRefreshTokens.map((token) => (
-            <div key={token.jti} className="flex items-center justify-between bg-gray-900 rounded-lg p-3 border border-gray-700">
-              <div className="text-sm text-gray-200">
-                <div className="font-mono">jti: {token.jti}</div>
-                <div className="text-gray-400">admin: {token.admin_username}</div>
-                <div className="text-gray-400">created: {formatDateTime(token.created_at)}</div>
-                <div className="text-gray-400">expires: {formatDateTime(token.expires_at)}</div>
-                {token.revoked_at && <div className="text-red-300">revoked: {formatDateTime(token.revoked_at)}</div>}
-              </div>
-              <div className="flex gap-2">
-                <Button variant="secondary" onClick={() => onRevokeRefreshToken(token.jti)} disabled={saving}>
-                  Revoke
-                </Button>
-              </div>
-            </div>
-          ))}
-        </div>
-        </div>
-      )}
-
       {mcpAuthMode === 'oauth2' && (
         <div className="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-3">
           <h3 className="text-lg font-semibold text-gray-100">OAuth2 (PKCE)</h3>
@@ -1931,10 +1760,70 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
               </div>
             )}
           </div>
+          <label className="flex items-start gap-2 text-gray-300">
+            <input
+              type="checkbox"
+              checked={mcpOpenRegistration}
+              onChange={(e) => setMcpOpenRegistration(e.target.checked)}
+            />
+            <span className="flex flex-col">
+              <span>Let clients register themselves</span>
+              <span className="text-xs text-gray-400">
+                Needed for one-click connection (Claude, ChatGPT and other MCP clients). Anyone can then
+                reach the sign-in page, so check the return address shown there before signing in.
+              </span>
+            </span>
+          </label>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <Field label="Access TTL (minutes)">
+            <Input
+              type="number"
+              min={1}
+              placeholder="e.g. 30"
+              value={mcpAccessTokenTtlMinutes}
+              onChange={(e) => setMcpAccessTokenTtlMinutes(e.target.value === '' ? '' : Number(e.target.value))}
+            />
+          </Field>
+          <Field label="Refresh TTL (days)">
+            <Input
+              type="number"
+              min={1}
+              placeholder="e.g. 30"
+              value={mcpRefreshTokenTtlDays}
+              onChange={(e) => setMcpRefreshTokenTtlDays(e.target.value === '' ? '' : Number(e.target.value))}
+            />
+          </Field>
+        </div>
+        <p className="text-xs text-gray-400">
+          Applies to newly issued OAuth tokens. Save with <span className="text-gray-200">Save MCP Settings</span> above.
+        </p>
+
+        <div className="space-y-2">
+          <div className="text-sm font-medium text-gray-200">Connected clients (refresh tokens)</div>
+          {mcpRefreshTokens.length === 0 && (
+            <div className="text-sm text-gray-400">No clients connected yet</div>
+          )}
+          {mcpRefreshTokens.map((token) => (
+            <div key={token.jti} className="flex items-center justify-between bg-gray-900 rounded-lg p-3 border border-gray-700">
+              <div className="text-sm text-gray-200">
+                <div className="font-mono">jti: {token.jti}</div>
+                <div className="text-gray-400">admin: {token.admin_username}</div>
+                <div className="text-gray-400">created: {formatDateTime(token.created_at)}</div>
+                <div className="text-gray-400">expires: {formatDateTime(token.expires_at)}</div>
+                {token.revoked_at && <div className="text-red-300">revoked: {formatDateTime(token.revoked_at)}</div>}
+              </div>
+              <div className="flex gap-2">
+                <Button variant="secondary" onClick={() => onRevokeRefreshToken(token.jti)} disabled={saving}>
+                  Revoke
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
         </div>
       )}
 
-      {mcpAuthMode !== 'bearer' && (
+      {mcpAuthMode === 'oauth2' && (
         <div className="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-3">
           <div>
             <h3 className="text-lg font-semibold text-gray-100">Recent OAuth Events</h3>
@@ -1951,6 +1840,7 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
                 <option value="authorize">authorize</option>
                 <option value="token">token</option>
                 <option value="refresh">refresh</option>
+                <option value="register">register</option>
               </Select>
             </Field>
             <Field label="Limit">

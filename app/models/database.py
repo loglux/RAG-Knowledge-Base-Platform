@@ -620,6 +620,11 @@ class MCPRefreshToken(Base):
         Integer, ForeignKey("admin_users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     jti: Mapped[str] = mapped_column(String(36), unique=True, nullable=False, index=True)
+    client_id: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    resource: Mapped[Optional[str]] = mapped_column(String(2048), nullable=True)
+    family_id: Mapped[Optional[str]] = mapped_column(
+        String(36), nullable=True, index=True, comment="Shared by all rotations of one grant"
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
@@ -638,7 +643,11 @@ class MCPAuthCode(Base):
     admin_user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("admin_users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    client_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    client_id: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    resource: Mapped[Optional[str]] = mapped_column(String(2048), nullable=True)
+    family_id: Mapped[Optional[str]] = mapped_column(
+        String(36), nullable=True, comment="Grant created from this code, revoked if it is replayed"
+    )
     redirect_uri: Mapped[str] = mapped_column(String(2048), nullable=False)
     code_hash: Mapped[str] = mapped_column(
         String(64),
@@ -656,6 +665,17 @@ class MCPAuthCode(Base):
     admin_user: Mapped["AdminUser"] = relationship("AdminUser")
 
 
+class MCPOAuthClient(Base):
+    """Clients that registered themselves (RFC 7591). Public clients: no secret."""
+
+    __tablename__ = "mcp_oauth_clients"
+
+    client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    client_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    redirect_uris: Mapped[str] = mapped_column(Text, nullable=False, comment="JSON list")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
 class MCPAuthEvent(Base):
     """Audit events for MCP OAuth flows."""
 
@@ -670,7 +690,7 @@ class MCPAuthEvent(Base):
     event_type: Mapped[str] = mapped_column(
         String(32), nullable=False, index=True, comment="authorize | token | refresh"
     )
-    client_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
+    client_id: Mapped[Optional[str]] = mapped_column(String(512), nullable=True, index=True)
     ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)

@@ -7,14 +7,17 @@ import logging
 import time
 import uuid as _uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Annotated, Any, Dict, List, Optional, cast
 from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import HTTPException
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
+from pydantic import Field, ValidationError
 from sqlalchemy import func, select
+from starlette.middleware import Middleware as ASGIMiddleware
 
 from app.api.v1.ollama import fetch_ollama_model_dimension
 from app.config import settings
@@ -24,10 +27,13 @@ from app.core.retrieval import get_retrieval_engine
 from app.core.system_settings import SystemSettingsManager
 from app.core.vector_store import get_vector_store
 from app.db.session import get_db_session
+from app.mcp.middleware import MCPAcceptMiddleware, MCPAuthMiddleware
+from app.mcp.tool_policy import ToolPolicy
 from app.models.database import AppSettings as AppSettingsModel
 from app.models.database import Document as DocumentModel
 from app.models.database import KnowledgeBase as KnowledgeBaseModel
 from app.models.enums import DocumentStatus, FileType
+from app.models.schemas import RetrievalSettingsUpdate
 from app.services.document_processor import get_document_processor
 from app.services.rag import get_rag_service
 from app.services.retrieval_settings import (
@@ -75,13 +81,6 @@ async def _get_enabled_tools() -> List[str]:
         except Exception:
             return settings.MCP_TOOLS_ENABLED
     return [item.strip() for item in raw.split(",") if item.strip()]
-
-
-async def _ensure_tool_enabled(name: str) -> Optional[str]:
-    enabled = await _get_enabled_tools()
-    if name not in enabled:
-        return f"Error: MCP tool '{name}' is disabled."
-    return None
 
 
 def _get_calling_admin_id() -> Optional[int]:
@@ -143,6 +142,18 @@ def _format_sources(sources: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _check_retrieval_options(values: Dict[str, Any]) -> None:
+    """Reject retrieval settings the REST API would not accept."""
+    unknown = sorted(set(values) - set(RetrievalSettingsUpdate.model_fields))
+    if unknown:
+        raise ToolError(f"Unknown retrieval settings: {', '.join(unknown)}")
+    try:
+        RetrievalSettingsUpdate(**values)
+    except ValidationError as exc:
+        problems = "; ".join(f"{e['loc'][0]}: {e['msg']}" for e in exc.errors() if e["loc"])
+        raise ToolError(f"Invalid retrieval settings: {problems or exc}") from exc
+
+
 def _parse_document_ids(value: Any) -> Optional[List[str]]:
     """Parse optional document_ids option into a normalized list of UUID strings."""
     if value is None:
@@ -159,7 +170,11 @@ def _parse_document_ids(value: Any) -> Optional[List[str]]:
 
 
 def build_mcp_app() -> FastMCP:
-    mcp = FastMCP("RAG MCP Server")
+    mcp = FastMCP(
+        "RAG MCP Server",
+        mask_error_details=True,
+        middleware=[ToolPolicy(_get_enabled_tools, _get_calling_admin_id)],
+    )
 
     @mcp.tool()
     async def rag_query(
@@ -169,19 +184,15 @@ def build_mcp_app() -> FastMCP:
         options: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Query the RAG backend and return answer with sources."""
-        disabled = await _ensure_tool_enabled("rag_query")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id is required (no default configured)."
+                raise ToolError("knowledge_base_id is required (no default configured).")
             if kb.is_deleted:
-                return f"Error: knowledge base {kb.id} is deleted."
+                raise ToolError(f"knowledge base {kb.id} is deleted.")
             if kb.document_count == 0:
-                return "Error: knowledge base is empty."
+                raise ToolError("knowledge base is empty.")
 
             settings_result = await db.execute(
                 select(AppSettingsModel).order_by(AppSettingsModel.id).limit(1)
@@ -191,6 +202,7 @@ def build_mcp_app() -> FastMCP:
             options_payload = options or {}
             overrides = dict(options_payload)
             document_ids = _parse_document_ids(overrides.pop("document_ids", None))
+            _check_retrieval_options(overrides)
             effective = resolve_retrieval_settings(
                 kb=kb, app_settings=app_settings, overrides=overrides
             )
@@ -240,12 +252,11 @@ def build_mcp_app() -> FastMCP:
         return "\n".join(p for p in parts if p)
 
     @mcp.tool()
-    async def list_knowledge_bases(page: int = 1, page_size: int = 50) -> str:
+    async def list_knowledge_bases(
+        page: Annotated[int, Field(ge=1)] = 1,
+        page_size: Annotated[int, Field(ge=1, le=200)] = 50,
+    ) -> str:
         """List knowledge bases in the backend."""
-        disabled = await _ensure_tool_enabled("list_knowledge_bases")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             result = await db.execute(
@@ -269,17 +280,17 @@ def build_mcp_app() -> FastMCP:
         return "\n".join(lines)
 
     @mcp.tool()
-    async def list_documents(knowledge_base_id: str, page: int = 1, page_size: int = 100) -> str:
+    async def list_documents(
+        knowledge_base_id: str,
+        page: Annotated[int, Field(ge=1)] = 1,
+        page_size: Annotated[int, Field(ge=1, le=200)] = 100,
+    ) -> str:
         """List documents for a knowledge base."""
-        disabled = await _ensure_tool_enabled("list_documents")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id is required."
+                raise ToolError("knowledge_base_id is required.")
             result = await db.execute(
                 select(DocumentModel)
                 .where(DocumentModel.knowledge_base_id == kb.id, DocumentModel.is_deleted == False)
@@ -304,17 +315,13 @@ def build_mcp_app() -> FastMCP:
         options: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Retrieve relevant chunks without generating an answer."""
-        disabled = await _ensure_tool_enabled("retrieve_chunks")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id is required."
+                raise ToolError("knowledge_base_id is required.")
             if kb.document_count == 0:
-                return "Error: knowledge base is empty."
+                raise ToolError("knowledge base is empty.")
 
             settings_result = await db.execute(
                 select(AppSettingsModel).order_by(AppSettingsModel.id).limit(1)
@@ -324,6 +331,7 @@ def build_mcp_app() -> FastMCP:
             options_payload = options or {}
             overrides = dict(options_payload)
             document_ids = _parse_document_ids(overrides.pop("document_ids", None))
+            _check_retrieval_options(overrides)
             effective = resolve_retrieval_settings(
                 kb=kb, app_settings=app_settings, overrides=overrides
             )
@@ -404,15 +412,11 @@ def build_mcp_app() -> FastMCP:
     @mcp.tool()
     async def get_kb_retrieval_settings(knowledge_base_id: str) -> str:
         """Get retrieval settings for a knowledge base."""
-        disabled = await _ensure_tool_enabled("get_kb_retrieval_settings")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id is required."
+                raise ToolError("knowledge_base_id is required.")
             settings_result = await db.execute(
                 select(AppSettingsModel).order_by(AppSettingsModel.id).limit(1)
             )
@@ -436,15 +440,13 @@ def build_mcp_app() -> FastMCP:
         knowledge_base_id: str, settings_payload: Dict[str, Any]
     ) -> str:
         """Set retrieval settings for a knowledge base."""
-        disabled = await _ensure_tool_enabled("set_kb_retrieval_settings")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id is required."
+                raise ToolError("knowledge_base_id is required.")
+            if settings_payload:
+                _check_retrieval_options(settings_payload)
             kb.retrieval_settings_json = json.dumps(settings_payload) if settings_payload else None
             await db.commit()
         return "OK"
@@ -452,15 +454,11 @@ def build_mcp_app() -> FastMCP:
     @mcp.tool()
     async def clear_kb_retrieval_settings(knowledge_base_id: str) -> str:
         """Clear retrieval settings for a knowledge base."""
-        disabled = await _ensure_tool_enabled("clear_kb_retrieval_settings")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id is required."
+                raise ToolError("knowledge_base_id is required.")
             kb.retrieval_settings_json = None
             await db.commit()
         return "OK"
@@ -468,15 +466,11 @@ def build_mcp_app() -> FastMCP:
     @mcp.tool()
     async def get_kb_effective_settings(knowledge_base_id: str) -> str:
         """Return KB configuration and effective retrieval settings."""
-        disabled = await _ensure_tool_enabled("get_kb_effective_settings")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id is required."
+                raise ToolError("knowledge_base_id is required.")
 
             settings_result = await db.execute(
                 select(AppSettingsModel).order_by(AppSettingsModel.id).limit(1)
@@ -586,10 +580,6 @@ def build_mcp_app() -> FastMCP:
         chunk_overlap: Optional[int] = None,
     ) -> str:
         """Create a new knowledge base. Returns the new KB id and name."""
-        disabled = await _ensure_tool_enabled("create_knowledge_base")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         model = embedding_model or "text-embedding-3-large"
         # A model not in the static catalog is assumed to be a locally-pulled
@@ -603,8 +593,8 @@ def build_mcp_app() -> FastMCP:
         else:
             embedding_dimension = await fetch_ollama_model_dimension(model)
             if embedding_dimension is None:
-                return (
-                    f"Error: unknown embedding_model '{model}'. "
+                raise ToolError(
+                    f"unknown embedding_model '{model}'. "
                     f"Available catalogued models: {', '.join(EMBEDDING_MODELS)}. "
                     "If this is a local Ollama model, pull it on the Ollama server first."
                 )
@@ -660,7 +650,8 @@ def build_mcp_app() -> FastMCP:
             except Exception as exc:
                 await db.delete(kb_model)
                 await db.commit()
-                return f"Error: failed to create vector collection: {exc}"
+                logger.error("MCP create_knowledge_base: %s", exc)
+                raise ToolError("failed to create the vector collection")
 
         return f"Created knowledge base '{name}' (id={kb_id}, model={model})"
 
@@ -673,15 +664,11 @@ def build_mcp_app() -> FastMCP:
         chunk_overlap: Optional[int] = None,
     ) -> str:
         """Update a knowledge base's name, description, or chunking config."""
-        disabled = await _ensure_tool_enabled("update_knowledge_base")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         try:
             kb_uuid = UUID(str(knowledge_base_id))
         except Exception:
-            return "Error: invalid knowledge_base_id."
+            raise ToolError("invalid knowledge_base_id.")
 
         update_fields: Dict[str, Any] = {
             k: v
@@ -694,7 +681,7 @@ def build_mcp_app() -> FastMCP:
             if v is not None
         }
         if not update_fields:
-            return "Error: at least one field to update must be provided."
+            raise ToolError("at least one field to update must be provided.")
 
         from app.api.v1.knowledge_bases import update_knowledge_base as _api_update_kb
         from app.models.schemas import KnowledgeBaseUpdate
@@ -708,22 +695,18 @@ def build_mcp_app() -> FastMCP:
                     user_id=admin_id,
                 )
             except HTTPException as exc:
-                return f"Error: {exc.detail}"
+                raise ToolError(f"{exc.detail}")
 
         return f"Updated knowledge base '{kb.name}' (id={kb.id})"
 
     @mcp.tool()
     async def delete_knowledge_base(knowledge_base_id: str) -> str:
         """Soft-delete a knowledge base, its documents, and their vectors."""
-        disabled = await _ensure_tool_enabled("delete_knowledge_base")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         try:
             kb_uuid = UUID(str(knowledge_base_id))
         except Exception:
-            return "Error: invalid knowledge_base_id."
+            raise ToolError("invalid knowledge_base_id.")
 
         from app.api.v1.knowledge_bases import delete_knowledge_base as _api_delete_kb
 
@@ -731,22 +714,18 @@ def build_mcp_app() -> FastMCP:
             try:
                 await _api_delete_kb(kb_id=kb_uuid, db=db, user_id=admin_id)
             except HTTPException as exc:
-                return f"Error: {exc.detail}"
+                raise ToolError(f"{exc.detail}")
 
         return f"Deleted knowledge base {knowledge_base_id}."
 
     @mcp.tool()
     async def ingest_url(url: str, knowledge_base_id: str) -> str:
         """Fetch a URL, extract its text, and add it as a document to a knowledge base."""
-        disabled = await _ensure_tool_enabled("ingest_url")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id not found."
+                raise ToolError("knowledge_base_id not found.")
 
             from app.services.url_extractor_client import (
                 Url2mdEmptyResult,
@@ -758,11 +737,11 @@ def build_mcp_app() -> FastMCP:
             try:
                 page = await extract_url(url)
             except Url2mdUnavailable as exc:
-                return f"Error: url2md service unavailable — {exc}"
+                raise ToolError(f"url2md service unavailable — {exc}")
             except Url2mdExtractionError as exc:
-                return f"Error: extraction failed — {exc}"
+                raise ToolError(f"extraction failed — {exc}")
             except Url2mdEmptyResult as exc:
-                return f"Error: no content extracted — {exc}"
+                raise ToolError(f"no content extracted — {exc}")
 
             from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
@@ -804,7 +783,7 @@ def build_mcp_app() -> FastMCP:
                 )
             )
             if dup:
-                return f"Error: a document from this URL already exists (id={dup.id})."
+                raise ToolError(f"a document from this URL already exists (id={dup.id}).")
 
             dup_content = await db.scalar(
                 select(DocumentModel).where(
@@ -814,7 +793,7 @@ def build_mcp_app() -> FastMCP:
                 )
             )
             if dup_content:
-                return f"Error: identical content already indexed (id={dup_content.id})."
+                raise ToolError(f"identical content already indexed (id={dup_content.id}).")
 
             if page.title:
                 safe = "".join(c if c.isalnum() or c in " -_" else "_" for c in page.title)[:80]
@@ -871,12 +850,8 @@ def build_mcp_app() -> FastMCP:
         title: Optional[str] = None,
     ) -> str:
         """Add a plain-text or markdown document directly to a knowledge base."""
-        disabled = await _ensure_tool_enabled("ingest_text")
-        if disabled:
-            return disabled
-
         if not content or not content.strip():
-            return "Error: content cannot be empty."
+            raise ToolError("content cannot be empty.")
 
         fname = filename
         if not fname:
@@ -893,7 +868,7 @@ def build_mcp_app() -> FastMCP:
         async with get_db_session() as db:
             kb = await _get_kb(db, knowledge_base_id, admin_id)
             if not kb:
-                return "Error: knowledge_base_id not found."
+                raise ToolError("knowledge_base_id not found.")
 
             dup = await db.scalar(
                 select(DocumentModel).where(
@@ -903,7 +878,7 @@ def build_mcp_app() -> FastMCP:
                 )
             )
             if dup:
-                return f"Error: identical content already indexed (id={dup.id})."
+                raise ToolError(f"identical content already indexed (id={dup.id}).")
 
             doc = DocumentModel(
                 knowledge_base_id=kb.id,
@@ -952,18 +927,14 @@ def build_mcp_app() -> FastMCP:
         original file needs to stay downloadable. For plain text/markdown that
         the agent authored itself, prefer ingest_text (no upload overhead).
         """
-        disabled = await _ensure_tool_enabled("upload_document")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         try:
             kb_uuid = UUID(str(knowledge_base_id))
         except Exception:
-            return "Error: invalid knowledge_base_id."
+            raise ToolError("invalid knowledge_base_id.")
 
         if bool(content_base64) == bool(path):
-            return "Error: provide exactly one of content_base64 or path."
+            raise ToolError("provide exactly one of content_base64 or path.")
 
         if path:
             inbox_dir = UPLOAD_INBOX_DIR.resolve()
@@ -972,9 +943,9 @@ def build_mcp_app() -> FastMCP:
             try:
                 candidate.relative_to(inbox_dir)
             except ValueError:
-                return "Error: path must stay within the uploads/inbox directory."
+                raise ToolError("path must stay within the uploads/inbox directory.")
             if not candidate.is_file():
-                return f"Error: file not found in uploads/inbox: {path}"
+                raise ToolError(f"file not found in uploads/inbox: {path}")
             content_bytes = candidate.read_bytes()
             filename = filename or candidate.name
         else:
@@ -982,12 +953,12 @@ def build_mcp_app() -> FastMCP:
             import binascii
 
             if not filename:
-                return "Error: filename is required when using content_base64."
+                raise ToolError("filename is required when using content_base64.")
             assert content_base64 is not None
             try:
                 content_bytes = base64.b64decode(content_base64, validate=True)
             except (binascii.Error, ValueError):
-                return "Error: content_base64 is not valid base64."
+                raise ToolError("content_base64 is not valid base64.")
 
         from io import BytesIO
 
@@ -1010,7 +981,7 @@ def build_mcp_app() -> FastMCP:
                     user_id=admin_id,
                 )
             except HTTPException as exc:
-                return f"Error: {exc.detail}"
+                raise ToolError(f"{exc.detail}")
 
         asyncio.create_task(background_tasks())
         return (
@@ -1032,28 +1003,24 @@ def build_mcp_app() -> FastMCP:
         `curl -X PUT -T file.pdf '<url>'`), expires in 5 minutes, and works
         exactly once.
         """
-        disabled = await _ensure_tool_enabled("create_upload_url")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         try:
             kb_uuid = UUID(str(knowledge_base_id))
         except Exception:
-            return "Error: invalid knowledge_base_id."
+            raise ToolError("invalid knowledge_base_id.")
 
         extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
         if extension not in {"txt", "md", "fb2", "docx", "pdf"}:
-            return (
-                f"Error: Unsupported file type: {extension}. " "Supported: txt, md, fb2, docx, pdf"
+            raise ToolError(
+                f"Unsupported file type: {extension}. " "Supported: txt, md, fb2, docx, pdf"
             )
 
         async with get_db_session() as db:
             kb = await db.get(KnowledgeBaseModel, kb_uuid)
             if not kb or kb.is_deleted:
-                return f"Error: knowledge base {knowledge_base_id} not found."
+                raise ToolError(f"knowledge base {knowledge_base_id} not found.")
             if kb.user_id is not None and kb.user_id != admin_id:
-                return f"Error: knowledge base {knowledge_base_id} not found."
+                raise ToolError(f"knowledge base {knowledge_base_id} not found.")
 
         from app.services.upload_signing import UPLOAD_URL_TTL_SECONDS, sign_upload
 
@@ -1076,15 +1043,11 @@ def build_mcp_app() -> FastMCP:
     @mcp.tool()
     async def delete_document(document_id: str) -> str:
         """Soft-delete a document and remove its vectors."""
-        disabled = await _ensure_tool_enabled("delete_document")
-        if disabled:
-            return disabled
-
         admin_id = _get_calling_admin_id()
         try:
             doc_uuid = UUID(str(document_id))
         except Exception:
-            return "Error: invalid document_id."
+            raise ToolError("invalid document_id.")
 
         from app.api.v1.documents import delete_document as _api_delete_document
 
@@ -1092,7 +1055,7 @@ def build_mcp_app() -> FastMCP:
             try:
                 await _api_delete_document(doc_id=doc_uuid, db=db, user_id=admin_id)
             except HTTPException as exc:
-                return f"Error: {exc.detail}"
+                raise ToolError(f"{exc.detail}")
 
         return f"Deleted document {document_id}."
 
@@ -1102,4 +1065,13 @@ def build_mcp_app() -> FastMCP:
 def get_mcp_app():
     mcp = build_mcp_app()
     # Use root path so mounting at /mcp exposes /mcp (not /mcp/mcp).
-    return mcp.http_app(path="/", stateless_http=True, json_response=True)
+    app = mcp.http_app(
+        path="/",
+        stateless_http=True,
+        json_response=True,
+        # Origin is checked in MCPAuthMiddleware, against the address stored in settings.
+        host_origin_protection=False,
+        middleware=[ASGIMiddleware(MCPAuthMiddleware), ASGIMiddleware(MCPAcceptMiddleware)],
+    )
+    app.router.redirect_slashes = False
+    return app

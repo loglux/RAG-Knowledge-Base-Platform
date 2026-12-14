@@ -1,31 +1,55 @@
-"""OAuth-style token endpoint for MCP clients."""
+"""OAuth 2.1 authorization server for the MCP endpoint.
+
+Active only when the MCP auth mode is "oauth2". Authorization code with PKCE
+and resource indicators, rotating refresh tokens, server and protected resource
+metadata, and client registration.
+"""
 
 import base64
 import hashlib
+import html
 import json
 import logging
+import re
 import secrets
 from datetime import timedelta
-from typing import Optional
-from urllib.parse import urlparse
+from typing import Dict, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from uuid import uuid4
 
 import bcrypt
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
+from app.core.rate_limit import limiter
 from app.core.system_settings import SystemSettingsManager
 from app.db.session import get_db
+from app.mcp.urls import (
+    is_loopback_host,
+    mcp_path,
+    public_base_url,
+    resource_url,
+    same_resource,
+)
 from app.models.database import AdminUser, MCPAuthCode
+from app.services.mcp_clients import (
+    ClientError,
+    OAuthClient,
+    open_registration_enabled,
+    register_client,
+    resolve_client,
+)
 from app.services.mcp_oauth_events import record_mcp_oauth_event
 from app.services.mcp_tokens import (
     create_mcp_access_token,
     create_mcp_refresh_token,
-    revoke_mcp_refresh_token,
+    find_mcp_refresh_token,
+    is_active_admin,
+    revoke_mcp_token_family,
     store_mcp_refresh_token,
-    validate_mcp_refresh_token,
 )
 from app.utils.time import utcnow
 
@@ -35,10 +59,11 @@ router = APIRouter(prefix="/oauth", tags=["oauth"])
 public_router = APIRouter(tags=["oauth"])
 
 AUTH_CODE_TTL_MINUTES = 10
-
-
-def _hash_code(code: str) -> str:
-    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+DEFAULT_ACCESS_TTL_MINUTES = 60
+DEFAULT_REFRESH_TTL_DAYS = 30
+NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+# RFC 7636: 43-128 unreserved characters.
+PKCE_VALUE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 
 
 def _s256_challenge(verifier: str) -> str:
@@ -46,501 +71,442 @@ def _s256_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).decode("utf-8").rstrip("=")
 
 
-def _parse_list_setting(raw: Optional[str]) -> list[str]:
-    if raw is None:
-        return []
-    raw = raw.strip()
-    if not raw:
-        return []
-    if raw.startswith("["):
-        try:
-            return [str(item).strip() for item in json.loads(raw) if str(item).strip()]
-        except Exception as exc:
-            logger.warning("Malformed JSON list setting, returning empty: %s", exc)
-            return []
-    return [item.strip() for item in raw.split(",") if item.strip()]
+def _hash_code(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
 
-def _validate_redirect_uri_format(redirect_uri: str) -> None:
-    parsed = urlparse(redirect_uri)
-    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid redirect_uri")
-    if parsed.fragment:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri must not contain fragment"
-        )
-    if parsed.scheme == "http":
-        host = (parsed.hostname or "").lower()
-        if host not in {"localhost", "127.0.0.1", "::1"}:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="HTTP redirect_uri is allowed only for localhost",
-            )
-
-
-async def _validate_oauth_client(db: AsyncSession, client_id: str, redirect_uri: str) -> None:
-    if not client_id or len(client_id) < 3 or len(client_id) > 128:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid client_id")
-
-    _validate_redirect_uri_format(redirect_uri)
-
-    allowed_clients = _parse_list_setting(
-        await SystemSettingsManager.get_setting(db, "mcp_oauth_allowed_client_ids")
+def _error(error: str, description: str, status_code: int = 400) -> JSONResponse:
+    """Error response of the token and registration endpoints (RFC 6749 §5.2)."""
+    return JSONResponse(
+        {"error": error, "error_description": description},
+        status_code=status_code,
+        headers=NO_STORE,
     )
-    if allowed_clients and client_id not in allowed_clients:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="OAuth client is not allowed"
-        )
-
-    allowed_redirect_uris = _parse_list_setting(
-        await SystemSettingsManager.get_setting(db, "mcp_oauth_allowed_redirect_uris")
-    )
-    if not allowed_redirect_uris:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="OAuth redirect allowlist is not configured",
-        )
-    if redirect_uri not in allowed_redirect_uris:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri is not allowed"
-        )
 
 
-def _normalize_base_url(base_url: Optional[str], mcp_path: str) -> Optional[str]:
+async def _require_oauth(db: AsyncSession, request: Request) -> str:
+    """The public base URL, if the authorization server is switched on."""
+    enabled = await SystemSettingsManager.get_setting(db, "mcp_enabled")
+    if enabled is None:
+        enabled = str(settings.MCP_ENABLED)
+    mode = await SystemSettingsManager.get_setting(db, "mcp_auth_mode") or settings.MCP_AUTH_MODE
+    if str(enabled).strip().lower() not in {"1", "true", "yes", "on"} or str(mode).lower() != (
+        "oauth2"
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="OAuth2 is disabled")
+    base_url = await public_base_url(db, request)
     if not base_url:
-        return None
-    value = base_url.strip().rstrip("/")
-    if not value:
-        return None
-    path = mcp_path if mcp_path.startswith("/") else f"/{mcp_path}"
-    if value.endswith(path):
-        value = value[: -len(path)].rstrip("/")
-    return value
-
-
-async def _get_public_base_url(db: AsyncSession, request: Request) -> str:
-    raw = await SystemSettingsManager.get_setting(db, "mcp_public_base_url")
-    mcp_path = (await SystemSettingsManager.get_setting(db, "mcp_path")) or "/mcp"
-    normalized = _normalize_base_url(raw, mcp_path)
-    if normalized:
-        return normalized
-    base = str(request.base_url).rstrip("/")
-    return base
-
-
-def _parse_positive_int(value: str | None, field_name: str) -> int:
-    if not value:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=f"Missing {field_name} setting"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Set the MCP public base URL in Settings to use OAuth2",
         )
-    try:
-        parsed = int(value)
-        if parsed > 0:
-            return parsed
-    except (TypeError, ValueError) as exc:
-        logger.debug("Failed to parse %s setting %r as int: %s", field_name, value, exc)
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid {field_name} setting"
+    return base_url
+
+
+# ---------------------------------------------------------------------------
+# Authorization endpoint
+# ---------------------------------------------------------------------------
+
+PAGE_HEADERS = {
+    **NO_STORE,
+    # No form-action: browsers apply it to the redirect back to the client too.
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def _page(body: str, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        "<!doctype html><html><head><meta charset='utf-8'><title>MCP Authorization</title></head>"
+        "<body style='font-family: sans-serif; max-width: 520px; margin: 40px auto;'>"
+        f"<h2>MCP Authorization</h2>{body}</body></html>",
+        status_code=status_code,
+        headers=PAGE_HEADERS,
     )
 
 
-class OAuthTokenResponse(BaseModel):
-    access_token: str
-    token_type: str
-    expires_in: int
-    refresh_token: Optional[str] = None
+def _login_form(
+    params: Dict[str, str], client: OAuthClient, message: Optional[str] = None
+) -> HTMLResponse:
+    target = urlparse(params["redirect_uri"])
+    name = client.name or client.client_id
+    warning = (
+        "<p><strong>This is an address on your own computer.</strong> Continue only if you "
+        "started the connection yourself just now.</p>"
+        if is_loopback_host(target.hostname)
+        else ""
+    )
+    hidden = "".join(
+        f"<input type='hidden' name='{html.escape(k)}' value='{html.escape(v)}'>"
+        for k, v in params.items()
+    )
+    field = "style='width: 100%; padding: 8px; margin: 6px 0;'"
+    return _page(
+        f"<p>The application <strong>{html.escape(name)}</strong> asks for access to your "
+        "knowledge bases.</p>"
+        f"<p>After sign-in you will be sent to <strong>{html.escape(target.netloc)}</strong>.</p>"
+        f"{warning}"
+        + (f"<p style='color:#b00'>{html.escape(message)}</p>" if message else "")
+        + f"<form method='post' action='/authorize'>{hidden}"
+        f"<label>Username</label><br><input type='text' name='username' {field}><br>"
+        f"<label>Password</label><br><input type='password' name='password' {field}><br>"
+        "<button type='submit' style='padding: 10px 16px;'>Authorize</button></form>",
+        status_code=401 if message else 200,
+    )
 
 
-class OAuthAuthorizeParams(BaseModel):
-    response_type: str
-    client_id: str
-    redirect_uri: str
-    code_challenge: str
-    code_challenge_method: str
-    state: Optional[str] = None
+def _redirect(redirect_uri: str, params: Dict[str, str]) -> RedirectResponse:
+    parsed = urlparse(redirect_uri)
+    query = parse_qsl(parsed.query, keep_blank_values=True) + list(params.items())
+    return RedirectResponse(
+        url=urlunparse(parsed._replace(query=urlencode(query))),
+        status_code=status.HTTP_302_FOUND,
+        headers=NO_STORE,
+    )
+
+
+async def _check_authorization_request(
+    db: AsyncSession, base_url: str, values: Dict[str, Optional[str]]
+):
+    """Validate an authorization request.
+
+    Returns (client, params) or a response: an error page while the redirect
+    address is not trusted, an error redirect once it is.
+    """
+    client_id = values.get("client_id") or ""
+    redirect_uri = values.get("redirect_uri") or ""
+    try:
+        client = await resolve_client(db, client_id, redirect_uri)
+    except ClientError as exc:
+        return _page(f"<p>{html.escape(str(exc))}</p>", status_code=400)
+
+    state = values.get("state")
+
+    def fail(error: str, description: str) -> RedirectResponse:
+        params = {"error": error, "error_description": description, "iss": base_url}
+        if state:
+            params["state"] = state
+        return _redirect(redirect_uri, params)
+
+    if values.get("response_type") != "code":
+        return fail("unsupported_response_type", "Only response_type=code is supported")
+    challenge = values.get("code_challenge") or ""
+    if values.get("code_challenge_method") != "S256" or not PKCE_VALUE.match(challenge):
+        return fail("invalid_request", "PKCE with code_challenge_method=S256 is required")
+    resource = values.get("resource")
+    if resource and not same_resource(resource, resource_url(base_url)):
+        return fail("invalid_target", "Unknown resource")
+
+    params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    if state:
+        params["state"] = state
+    if resource:
+        params["resource"] = resource
+    return client, params
 
 
 @public_router.get("/authorize", response_class=HTMLResponse)
-async def oauth_authorize_form(
-    request: Request,
-    response_type: str,
-    client_id: str,
-    redirect_uri: str,
-    code_challenge: str,
-    code_challenge_method: str = "S256",
-    state: Optional[str] = None,
-    db: AsyncSession = Depends(get_db),
-):
-    mode = (await SystemSettingsManager.get_setting(db, "mcp_auth_mode") or "bearer").lower()
-    if mode != "oauth2":
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="OAuth2 is disabled")
-    if response_type != "code":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported response_type"
-        )
-    if code_challenge_method not in {"S256"}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported code_challenge_method"
-        )
-    await _validate_oauth_client(db, client_id, redirect_uri)
-
-    hidden = {
-        "response_type": response_type,
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "code_challenge": code_challenge,
-        "code_challenge_method": code_challenge_method,
-        "state": state or "",
-    }
-    inputs = "\n".join(f'<input type="hidden" name="{k}" value="{v}">' for k, v in hidden.items())
-    return HTMLResponse(f"""
-        <html>
-          <head>
-            <title>MCP Authorization</title>
-          </head>
-          <body style="font-family: sans-serif; max-width: 520px; margin: 40px auto;">
-            <h2>MCP Authorization</h2>
-            <p>Sign in with an admin account to authorize the client.</p>
-            <form method="post" action="/authorize">
-              {inputs}
-              <label>Username</label><br/>
-              <input type="text" name="username" style="width: 100%; padding: 8px; margin: 6px 0;" /><br/>
-              <label>Password</label><br/>
-              <input type="password" name="password" style="width: 100%; padding: 8px; margin: 6px 0;" /><br/>
-              <button type="submit" style="padding: 10px 16px;">Authorize</button>
-            </form>
-          </body>
-        </html>
-        """)
+async def oauth_authorize_form(request: Request, db: AsyncSession = Depends(get_db)) -> Response:
+    base_url = await _require_oauth(db, request)
+    checked = await _check_authorization_request(db, base_url, dict(request.query_params))
+    if isinstance(checked, Response):
+        return checked
+    client, params = checked
+    return _login_form(params, client)
 
 
 @public_router.post("/authorize")
-async def oauth_authorize(
-    request: Request,
-    response_type: str = Form(...),
-    client_id: str = Form(...),
-    redirect_uri: str = Form(...),
-    code_challenge: str = Form(...),
-    code_challenge_method: str = Form("S256"),
-    state: Optional[str] = Form(None),
-    username: str = Form(...),
-    password: str = Form(...),
-    db: AsyncSession = Depends(get_db),
-):
-    if response_type != "code":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported response_type"
-        )
-    if code_challenge_method not in {"S256"}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported code_challenge_method"
-        )
-    await _validate_oauth_client(db, client_id, redirect_uri)
+@limiter.limit("10/minute")
+async def oauth_authorize(request: Request, db: AsyncSession = Depends(get_db)) -> Response:
+    base_url = await _require_oauth(db, request)
+    form = {key: str(value) for key, value in (await request.form()).items()}
+    checked = await _check_authorization_request(db, base_url, dict(form))
+    if isinstance(checked, Response):
+        return checked
+    client, params = checked
 
-    mode = (await SystemSettingsManager.get_setting(db, "mcp_auth_mode") or "bearer").lower()
-    if mode != "oauth2":
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="OAuth2 is disabled")
-
-    result = await db.execute(select(AdminUser).where(AdminUser.username == username))
+    result = await db.execute(select(AdminUser).where(AdminUser.username == form.get("username")))
     admin = result.scalar_one_or_none()
-    if not admin or not admin.is_active:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-    if not bcrypt.checkpw(password.encode("utf-8"), admin.password_hash.encode("utf-8")):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    password = form.get("password") or ""
+    if (
+        not admin
+        or not admin.is_active
+        or not bcrypt.checkpw(password.encode("utf-8"), admin.password_hash.encode("utf-8"))
+    ):
+        return _login_form(params, client, message="Invalid username or password")
 
     code = secrets.token_urlsafe(32)
-    record = MCPAuthCode(
-        admin_user_id=admin.id,
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        code_hash=_hash_code(code),
-        code_challenge=code_challenge,
-        code_challenge_method=code_challenge_method,
-        expires_at=utcnow() + timedelta(minutes=AUTH_CODE_TTL_MINUTES),
+    db.add(
+        MCPAuthCode(
+            admin_user_id=admin.id,
+            client_id=params["client_id"],
+            redirect_uri=params["redirect_uri"],
+            resource=resource_url(base_url),
+            code_hash=_hash_code(code),
+            code_challenge=params["code_challenge"],
+            code_challenge_method="S256",
+            expires_at=utcnow() + timedelta(minutes=AUTH_CODE_TTL_MINUTES),
+        )
     )
-    db.add(record)
     await db.commit()
+    await _record(db, request, "authorize", admin.id, params["client_id"])
 
+    answer = {"code": code, "iss": base_url}
+    if "state" in params:
+        answer["state"] = params["state"]
+    return _redirect(params["redirect_uri"], answer)
+
+
+# ---------------------------------------------------------------------------
+# Token endpoint
+# ---------------------------------------------------------------------------
+
+
+async def _record(
+    db: AsyncSession, request: Request, event_type: str, admin_id: Optional[int], client_id: str
+) -> None:
     await record_mcp_oauth_event(
         db,
-        event_type="authorize",
-        admin_user_id=admin.id,
+        event_type=event_type,
+        admin_user_id=admin_id,
         client_id=client_id,
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
     )
 
-    redirect = f"{redirect_uri}?code={code}"
-    if state:
-        redirect += f"&state={state}"
-    return RedirectResponse(url=redirect, status_code=status.HTTP_302_FOUND)
+
+async def _ttl(db: AsyncSession, key: str, default: int) -> int:
+    raw = await SystemSettingsManager.get_setting(db, key)
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        logger.warning("Setting %s is not a number: %r", key, raw)
+        return default
+    return value if value > 0 else default
 
 
-@public_router.post("/token", response_model=OAuthTokenResponse)
-async def oauth_token_root(
-    request: Request,
-    grant_type: str = Form(...),
-    code: Optional[str] = Form(None),
-    code_verifier: Optional[str] = Form(None),
-    redirect_uri: Optional[str] = Form(None),
-    client_id: Optional[str] = Form(None),
-    username: Optional[str] = Form(None),
-    password: Optional[str] = Form(None),
-    refresh_token: Optional[str] = Form(None),
-    db: AsyncSession = Depends(get_db),
-):
-    return await _handle_oauth_token(
-        request=request,
-        grant_type=grant_type,
-        code=code,
-        code_verifier=code_verifier,
-        redirect_uri=redirect_uri,
+async def _issue_tokens(
+    db: AsyncSession, admin_id: int, client_id: str, resource: str, family_id: str
+) -> JSONResponse:
+    access_ttl = await _ttl(db, "mcp_access_token_ttl_minutes", DEFAULT_ACCESS_TTL_MINUTES)
+    refresh_ttl = await _ttl(db, "mcp_refresh_token_ttl_days", DEFAULT_REFRESH_TTL_DAYS)
+    refresh_token, jti, expires_at = create_mcp_refresh_token(admin_id, refresh_ttl)
+    await store_mcp_refresh_token(
+        db,
+        admin_id,
+        jti,
+        expires_at,
         client_id=client_id,
-        username=username,
-        password=password,
-        refresh_token=refresh_token,
-        db=db,
+        resource=resource,
+        family_id=family_id,
+    )
+    access_token, expires_in = create_mcp_access_token(
+        admin_id, access_ttl, resource=resource, family_id=family_id
+    )
+    return JSONResponse(
+        {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "refresh_token": refresh_token,
+        },
+        headers=NO_STORE,
     )
 
 
-@router.post("/token", response_model=OAuthTokenResponse)
-async def oauth_token(
-    request: Request,
-    grant_type: str = Form(...),
-    code: Optional[str] = Form(None),
-    code_verifier: Optional[str] = Form(None),
-    redirect_uri: Optional[str] = Form(None),
-    client_id: Optional[str] = Form(None),
-    username: Optional[str] = Form(None),
-    password: Optional[str] = Form(None),
-    refresh_token: Optional[str] = Form(None),
-    db: AsyncSession = Depends(get_db),
-):
-    return await _handle_oauth_token(
-        request=request,
-        grant_type=grant_type,
-        code=code,
-        code_verifier=code_verifier,
-        redirect_uri=redirect_uri,
-        client_id=client_id,
-        username=username,
-        password=password,
-        refresh_token=refresh_token,
-        db=db,
+async def _exchange_code(
+    db: AsyncSession, request: Request, form: Dict[str, str], resource: str
+) -> JSONResponse:
+    code, verifier = form.get("code"), form.get("code_verifier")
+    client_id, redirect_uri = form.get("client_id"), form.get("redirect_uri")
+    if not code or not verifier or not client_id or not redirect_uri:
+        return _error("invalid_request", "code, code_verifier, client_id and redirect_uri required")
+
+    result = await db.execute(select(MCPAuthCode).where(MCPAuthCode.code_hash == _hash_code(code)))
+    record = result.scalar_one_or_none()
+    if not record or record.client_id != client_id or record.redirect_uri != redirect_uri:
+        return _error("invalid_grant", "Unknown authorization code")
+    if not PKCE_VALUE.match(verifier) or not secrets.compare_digest(
+        _s256_challenge(verifier), record.code_challenge
+    ):
+        return _error("invalid_grant", "code_verifier does not match")
+    if record.used_at is not None:
+        # A replayed code means it leaked: end what was issued from it.
+        if record.family_id:
+            await revoke_mcp_token_family(db, record.family_id)
+        return _error("invalid_grant", "Authorization code already used")
+    if record.expires_at < utcnow():
+        return _error("invalid_grant", "Authorization code expired")
+    if record.resource != resource:
+        return _error("invalid_grant", "The code was issued for another resource")
+    if not await is_active_admin(db, record.admin_user_id):
+        return _error("invalid_grant", "The account is disabled")
+
+    family_id = str(uuid4())
+    claimed = await db.execute(
+        update(MCPAuthCode)
+        .where(MCPAuthCode.id == record.id, MCPAuthCode.used_at.is_(None))
+        .values(used_at=utcnow(), family_id=family_id)
+        .returning(MCPAuthCode.id)
     )
+    if claimed.scalar_one_or_none() is None:
+        return _error("invalid_grant", "Authorization code already used")
+    admin_id = record.admin_user_id
+    await db.commit()
+
+    response = await _issue_tokens(db, admin_id, client_id, resource, family_id)
+    await _record(db, request, "token", admin_id, client_id)
+    return response
 
 
-async def _handle_oauth_token(
-    request: Request,
-    grant_type: str,
-    code: Optional[str],
-    code_verifier: Optional[str],
-    redirect_uri: Optional[str],
-    client_id: Optional[str],
-    username: Optional[str],
-    password: Optional[str],
-    refresh_token: Optional[str],
-    db: AsyncSession,
-):
-    mode = (await SystemSettingsManager.get_setting(db, "mcp_auth_mode") or "bearer").lower()
+async def _refresh(
+    db: AsyncSession, request: Request, form: Dict[str, str], resource: str
+) -> JSONResponse:
+    token, client_id = form.get("refresh_token"), form.get("client_id")
+    if not token or not client_id:
+        return _error("invalid_request", "refresh_token and client_id are required")
+    record = await find_mcp_refresh_token(db, token)
+    if not record or not record.family_id or record.client_id != client_id:
+        return _error("invalid_grant", "Invalid refresh token")
+    family_id, admin_id = record.family_id, record.admin_user_id
+    if record.revoked_at is not None:
+        # A rotated token used again: either side may be a thief, so both lose.
+        await revoke_mcp_token_family(db, family_id)
+        return _error("invalid_grant", "Refresh token already used")
+    if record.resource != resource:
+        return _error("invalid_grant", "The token was issued for another resource")
+    if not await is_active_admin(db, admin_id):
+        return _error("invalid_grant", "The account is disabled")
 
-    if grant_type == "password":
-        if mode != "refresh":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Password grant disabled"
-            )
-        if not username or not password:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Missing credentials"
-            )
-        result = await db.execute(select(AdminUser).where(AdminUser.username == username))
-        admin = result.scalar_one_or_none()
-        if not admin or not admin.is_active:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-            )
-        if not bcrypt.checkpw(password.encode("utf-8"), admin.password_hash.encode("utf-8")):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-            )
+    record.revoked_at = utcnow()
+    response = await _issue_tokens(db, admin_id, client_id, resource, family_id)
+    await _record(db, request, "refresh", admin_id, client_id)
+    return response
 
-        access_ttl = _parse_positive_int(
-            await SystemSettingsManager.get_setting(db, "mcp_access_token_ttl_minutes"),
-            "mcp_access_token_ttl_minutes",
-        )
-        refresh_ttl = _parse_positive_int(
-            await SystemSettingsManager.get_setting(db, "mcp_refresh_token_ttl_days"),
-            "mcp_refresh_token_ttl_days",
-        )
-        access_token, expires_in = create_mcp_access_token(admin.id, access_ttl)
-        refresh_token_value, jti, expires_at = create_mcp_refresh_token(admin.id, refresh_ttl)
-        await store_mcp_refresh_token(db, admin.id, jti, expires_at)
 
-        await record_mcp_oauth_event(
-            db,
-            event_type="token",
-            admin_user_id=admin.id,
-            client_id=client_id or "password",
-            ip_address=request.client.host if request.client else None,
-            user_agent=request.headers.get("user-agent"),
-        )
+async def _handle_token(request: Request, db: AsyncSession) -> Response:
+    base_url = await _require_oauth(db, request)
+    form = {key: str(value) for key, value in (await request.form()).items()}
+    resource = resource_url(base_url)
+    requested = form.get("resource")
+    if requested and not same_resource(requested, resource):
+        return _error("invalid_target", "Unknown resource")
 
-        return OAuthTokenResponse(
-            access_token=access_token,
-            token_type="bearer",
-            expires_in=expires_in,
-            refresh_token=refresh_token_value,
-        )
-
+    grant_type = form.get("grant_type")
     if grant_type == "authorization_code":
-        if mode != "oauth2":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Authorization code grant disabled"
-            )
-        if not code or not code_verifier or not redirect_uri or not client_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Missing authorization_code parameters",
-            )
-        await _validate_oauth_client(db, client_id, redirect_uri)
-
-        code_hash = _hash_code(code)
-        result = await db.execute(select(MCPAuthCode).where(MCPAuthCode.code_hash == code_hash))
-        record = result.scalar_one_or_none()
-        if not record:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid code")
-        if record.used_at is not None or record.expires_at < utcnow():
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Expired code")
-        if record.client_id != client_id or record.redirect_uri != redirect_uri:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid code parameters"
-            )
-
-        if record.code_challenge_method != "S256":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported code challenge method"
-            )
-        if _s256_challenge(code_verifier) != record.code_challenge:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid code verifier"
-            )
-
-        record.used_at = utcnow()
-        await db.commit()
-
-        access_ttl = _parse_positive_int(
-            await SystemSettingsManager.get_setting(db, "mcp_access_token_ttl_minutes"),
-            "mcp_access_token_ttl_minutes",
-        )
-        refresh_ttl = _parse_positive_int(
-            await SystemSettingsManager.get_setting(db, "mcp_refresh_token_ttl_days"),
-            "mcp_refresh_token_ttl_days",
-        )
-        access_token, expires_in = create_mcp_access_token(record.admin_user_id, access_ttl)
-        refresh_token_value, jti, expires_at = create_mcp_refresh_token(
-            record.admin_user_id, refresh_ttl
-        )
-        await store_mcp_refresh_token(db, record.admin_user_id, jti, expires_at)
-
-        await record_mcp_oauth_event(
-            db,
-            event_type="token",
-            admin_user_id=record.admin_user_id,
-            client_id=client_id,
-            ip_address=request.client.host if request.client else None,
-            user_agent=request.headers.get("user-agent"),
-        )
-
-        return OAuthTokenResponse(
-            access_token=access_token,
-            token_type="bearer",
-            expires_in=expires_in,
-            refresh_token=refresh_token_value,
-        )
-
+        return await _exchange_code(db, request, form, resource)
     if grant_type == "refresh_token":
-        if mode not in {"refresh", "oauth2"}:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Refresh token grant disabled"
-            )
-        if not refresh_token:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Missing refresh token"
-            )
-        validated = await validate_mcp_refresh_token(db, refresh_token)
-        if not validated:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token"
-            )
+        return await _refresh(db, request, form, resource)
+    if not grant_type:
+        return _error("invalid_request", "grant_type is required")
+    return _error("unsupported_grant_type", "Use authorization_code or refresh_token")
 
-        admin_id, jti = validated
 
-        # Rotate refresh token
-        await revoke_mcp_refresh_token(db, jti)
-        access_ttl = _parse_positive_int(
-            await SystemSettingsManager.get_setting(db, "mcp_access_token_ttl_minutes"),
-            "mcp_access_token_ttl_minutes",
-        )
-        refresh_ttl = _parse_positive_int(
-            await SystemSettingsManager.get_setting(db, "mcp_refresh_token_ttl_days"),
-            "mcp_refresh_token_ttl_days",
-        )
-        access_token, expires_in = create_mcp_access_token(admin_id, access_ttl)
-        refresh_token_value, new_jti, expires_at = create_mcp_refresh_token(admin_id, refresh_ttl)
-        await store_mcp_refresh_token(db, admin_id, new_jti, expires_at)
+@public_router.post("/token")
+@limiter.limit("60/minute")
+async def oauth_token_root(request: Request, db: AsyncSession = Depends(get_db)) -> Response:
+    return await _handle_token(request, db)
 
-        await record_mcp_oauth_event(
-            db,
-            event_type="refresh",
-            admin_user_id=admin_id,
-            client_id=client_id or "refresh_token",
-            ip_address=request.client.host if request.client else None,
-            user_agent=request.headers.get("user-agent"),
-        )
 
-        return OAuthTokenResponse(
-            access_token=access_token,
-            token_type="bearer",
-            expires_in=expires_in,
-            refresh_token=refresh_token_value,
-        )
+@router.post("/token")
+@limiter.limit("60/minute")
+async def oauth_token(request: Request, db: AsyncSession = Depends(get_db)) -> Response:
+    return await _handle_token(request, db)
 
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported grant_type")
+
+# ---------------------------------------------------------------------------
+# Client registration (RFC 7591)
+# ---------------------------------------------------------------------------
+
+
+@public_router.post("/register")
+@limiter.limit("10/minute")
+async def oauth_register(request: Request, db: AsyncSession = Depends(get_db)) -> Response:
+    await _require_oauth(db, request)
+    if not await open_registration_enabled(db):
+        raise HTTPException(status_code=404, detail="Client registration is disabled")
+    try:
+        metadata = json.loads(await request.body())
+        if not isinstance(metadata, dict):
+            raise ValueError
+    except ValueError:
+        return _error("invalid_client_metadata", "The body must be a JSON object")
+    try:
+        client = await register_client(db, metadata)
+    except ClientError as exc:
+        code = "invalid_redirect_uri" if "redirect" in str(exc) else "invalid_client_metadata"
+        return _error(code, str(exc))
+    await _record(db, request, "register", None, client.client_id)
+    return JSONResponse(
+        {
+            "client_id": client.client_id,
+            "client_name": client.name,
+            "redirect_uris": client.redirect_uris,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        },
+        status_code=201,
+        headers=NO_STORE,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metadata (RFC 8414, RFC 9728)
+# ---------------------------------------------------------------------------
 
 
 @public_router.get("/.well-known/oauth-authorization-server")
-async def oauth_authorization_metadata(request: Request, db: AsyncSession = Depends(get_db)):
-    base_url = await _get_public_base_url(db, request)
-    return JSONResponse(
-        {
-            "issuer": base_url,
-            "authorization_endpoint": f"{base_url}/authorize",
-            "token_endpoint": f"{base_url}/token",
-            "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
-            "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["none"],
-        }
-    )
+async def oauth_authorization_metadata(
+    request: Request, db: AsyncSession = Depends(get_db)
+) -> JSONResponse:
+    base_url = await _require_oauth(db, request)
+    open_registration = await open_registration_enabled(db)
+    metadata = {
+        "issuer": base_url,
+        "authorization_endpoint": f"{base_url}/authorize",
+        "token_endpoint": f"{base_url}/token",
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "authorization_response_iss_parameter_supported": True,
+        "client_id_metadata_document_supported": open_registration,
+    }
+    if open_registration:
+        metadata["registration_endpoint"] = f"{base_url}/register"
+    return JSONResponse(metadata)
 
 
 @public_router.get("/.well-known/oauth-protected-resource")
-async def oauth_protected_resource_metadata(request: Request, db: AsyncSession = Depends(get_db)):
-    base_url = await _get_public_base_url(db, request)
-    mcp_path = (await SystemSettingsManager.get_setting(db, "mcp_path")) or "/mcp"
-    mcp_path = mcp_path if mcp_path.startswith("/") else f"/{mcp_path}"
+async def oauth_protected_resource_metadata(
+    request: Request, db: AsyncSession = Depends(get_db)
+) -> JSONResponse:
+    base_url = await _require_oauth(db, request)
     return JSONResponse(
         {
-            "resource": f"{base_url}{mcp_path}",
+            "resource": resource_url(base_url),
             "authorization_servers": [base_url],
+            "bearer_methods_supported": ["header"],
         }
     )
 
 
 @public_router.get("/.well-known/oauth-protected-resource/{resource:path}")
 async def oauth_protected_resource_metadata_path(
-    request: Request,
-    resource: str,
-    db: AsyncSession = Depends(get_db),
-):
+    request: Request, resource: str, db: AsyncSession = Depends(get_db)
+) -> JSONResponse:
+    if f"/{resource.rstrip('/')}" != mcp_path():
+        raise HTTPException(status_code=404, detail="Unknown resource")
     return await oauth_protected_resource_metadata(request, db)
