@@ -11,6 +11,7 @@ In-memory storage is fine: each deployment runs exactly one `api` container
 """
 
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 
-limiter = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
+from app.core.client_address import client_address
+
+limiter = Limiter(key_func=client_address, default_limits=["120/minute"])

@@ -122,6 +122,10 @@ services:
       # url2md web extraction service (optional — start with: make url2md-up-raglab)
       - URL2MD_URL=http://url2md:8010
 
+      # Reverse proxies whose X-Forwarded-For is believed (rate limits are per visitor).
+      # Behind your own proxy, add its address in .env: TRUSTED_PROXIES=frontend,10.0.0.1
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-frontend}
+
       # CORS (adjust for your domain if needed)
       - CORS_ORIGINS=http://localhost:3000,http://localhost:5173,http://localhost:5175
     volumes:

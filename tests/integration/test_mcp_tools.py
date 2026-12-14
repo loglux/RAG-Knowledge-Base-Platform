@@ -585,12 +585,27 @@ class TestUploadDocument:
 @pytest.mark.integration
 @pytest.mark.asyncio
 class TestUploadDocumentViaPath:
-    @pytest.fixture
-    def inbox_dir(self, tmp_path, monkeypatch):
+    @pytest_asyncio.fixture
+    async def inbox_dir(self, tmp_path, monkeypatch, test_db, test_admin):
+        await test_db.commit()  # the tool reads the admin through its own session
         inbox = tmp_path / "inbox"
-        inbox.mkdir()
+        own = inbox / test_admin.username
+        own.mkdir(parents=True)
         monkeypatch.setattr("app.mcp.server.UPLOAD_INBOX_DIR", inbox)
-        return inbox
+        monkeypatch.setattr("app.mcp.server._get_calling_admin_id", lambda: test_admin.id)
+        return own
+
+    async def test_another_admins_file_is_out_of_reach(
+        self, mcp_app, sample_kb: KnowledgeBase, inbox_dir
+    ):
+        other = inbox_dir.parent / "someone-else"
+        other.mkdir()
+        (other / "private.txt").write_text("not yours")
+        for path in ("../someone-else/private.txt", str(other / "private.txt")):
+            text = await _call(
+                mcp_app, "upload_document", knowledge_base_id=str(sample_kb.id), path=path
+            )
+            assert text == "Error: path must stay within your own uploads/inbox folder."
 
     async def test_file_not_found(self, mcp_app, sample_kb: KnowledgeBase, inbox_dir):
         text = await _call(
@@ -612,7 +627,7 @@ class TestUploadDocumentViaPath:
             knowledge_base_id=str(sample_kb.id),
             path="../secret.txt",
         )
-        assert text == "Error: path must stay within the uploads/inbox directory."
+        assert text == "Error: path must stay within your own uploads/inbox folder."
 
     async def test_uploads_from_inbox(self, mcp_app, sample_kb: KnowledgeBase, mcp_db, inbox_dir):
         pdf_bytes = base64.b64decode(_make_test_pdf_base64("From inbox"))

@@ -164,6 +164,13 @@ class Settings(BaseSettings):
     )
 
     # MCP (Model Context Protocol)
+    TRUSTED_PROXIES: str = Field(
+        default="frontend",
+        description=(
+            "Reverse proxies whose X-Forwarded-For is believed: host names, addresses "
+            "or networks, comma separated"
+        ),
+    )
     MCP_ENABLED: bool = Field(default=False, description="Enable MCP endpoint")
     MCP_PATH: str = Field(default="/mcp", description="MCP endpoint path")
     MCP_PUBLIC_BASE_URL: Optional[str] = Field(

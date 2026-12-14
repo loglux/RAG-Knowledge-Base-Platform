@@ -274,7 +274,11 @@ A client only sees the knowledge bases of the admin who authorized it. Disabling
 their MCP access.
 
 Behind your own reverse proxy, route `/mcp`, `/authorize`, `/token`, `/register` and
-`/.well-known/` to the API.
+`/.well-known/` to the API. Add the proxy's address to `TRUSTED_PROXIES` in `.env`
+(for example `TRUSTED_PROXIES=frontend,10.0.0.1`), otherwise all visitors share one rate limit.
+
+`upload_document` with `path` reads only from the calling admin's folder,
+`uploads/inbox/<username>/`.
 
 ## Windowed Retrieval (Context Expansion)
 

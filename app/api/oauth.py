@@ -24,6 +24,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.core.client_address import client_address
 from app.core.rate_limit import limiter
 from app.core.system_settings import SystemSettingsManager
 from app.db.session import get_db
@@ -280,7 +281,7 @@ async def _record(
         event_type=event_type,
         admin_user_id=admin_id,
         client_id=client_id,
-        ip_address=request.client.host if request.client else None,
+        ip_address=client_address(request),
         user_agent=request.headers.get("user-agent"),
     )
 

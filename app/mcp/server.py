@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid as _uuid
 from pathlib import Path
@@ -29,6 +30,7 @@ from app.core.vector_store import get_vector_store
 from app.db.session import get_db_session
 from app.mcp.middleware import MCPAcceptMiddleware, MCPAuthMiddleware
 from app.mcp.tool_policy import ToolPolicy
+from app.models.database import AdminUser as AdminUserModel
 from app.models.database import AppSettings as AppSettingsModel
 from app.models.database import Document as DocumentModel
 from app.models.database import KnowledgeBase as KnowledgeBaseModel
@@ -106,6 +108,13 @@ def _get_calling_admin_id() -> Optional[int]:
         return None
     logger.warning("MCP tool call has no mcp_admin_id in request.state - auth middleware bug?")
     return None
+
+
+def _inbox_for(admin_id: Optional[int], username: str) -> Path:
+    """Each admin's own folder under uploads/inbox: nobody reads another's files."""
+    if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", username):
+        return UPLOAD_INBOX_DIR / username
+    return UPLOAD_INBOX_DIR / f"admin-{admin_id}"
 
 
 async def _get_kb(
@@ -918,7 +927,8 @@ def build_mcp_app() -> FastMCP:
           small files, but the calling agent's own tool-call context usually
           truncates well under 1MB — impractical for most PDFs.
         - path: filename (or relative path) of a file already placed under
-          the uploads/inbox/ directory on the RAG host (e.g. via scp), read
+          your own folder uploads/inbox/<your admin username>/ on the RAG host
+          (e.g. via scp), read
           directly from disk with no base64 round-trip. Recommended for PDFs
           and anything over a few tens of KB.
 
@@ -937,15 +947,19 @@ def build_mcp_app() -> FastMCP:
             raise ToolError("provide exactly one of content_base64 or path.")
 
         if path:
-            inbox_dir = UPLOAD_INBOX_DIR.resolve()
+            async with get_db_session() as db:
+                admin = await db.get(AdminUserModel, admin_id) if admin_id is not None else None
+            if admin is None:
+                raise ToolError("path needs an authenticated admin.")
+            inbox_dir = _inbox_for(admin_id, admin.username).resolve()
             inbox_dir.mkdir(parents=True, exist_ok=True)
             candidate = (inbox_dir / path).resolve()
             try:
                 candidate.relative_to(inbox_dir)
             except ValueError:
-                raise ToolError("path must stay within the uploads/inbox directory.")
+                raise ToolError("path must stay within your own uploads/inbox folder.")
             if not candidate.is_file():
-                raise ToolError(f"file not found in uploads/inbox: {path}")
+                raise ToolError(f"file not found in uploads/inbox/{inbox_dir.name}: {path}")
             content_bytes = candidate.read_bytes()
             filename = filename or candidate.name
         else:
