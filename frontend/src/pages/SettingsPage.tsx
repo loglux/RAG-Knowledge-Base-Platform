@@ -43,6 +43,12 @@ const MCP_TOOL_OPTIONS = [
 
 type TabType = 'query' | 'kb-defaults' | 'ai-providers' | 'databases' | 'prompts' | 'kb-transfer' | 'mcp' | 'admins'
 
+const toLines = (value: string) =>
+  value
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+
 export function SettingsPage() {
   const navigate = useNavigate()
   const location = useLocation()
@@ -170,6 +176,8 @@ export function SettingsPage() {
   const [mcpAccessTokenTtlMinutes, setMcpAccessTokenTtlMinutes] = useState<number | ''>('')
   const [mcpRefreshTokenTtlDays, setMcpRefreshTokenTtlDays] = useState<number | ''>('')
   const [mcpOpenRegistration, setMcpOpenRegistration] = useState(true)
+  const [mcpRedirectUris, setMcpRedirectUris] = useState('')
+  const [mcpClientIds, setMcpClientIds] = useState('')
   const [mcpRefreshTokens, setMcpRefreshTokens] = useState<MCPRefreshToken[]>([])
   const [mcpOAuthEvents, setMcpOAuthEvents] = useState<MCPOAuthEvent[]>([])
   const [mcpOAuthEventsLimit, setMcpOAuthEventsLimit] = useState(20)
@@ -309,6 +317,8 @@ export function SettingsPage() {
       if (typeof systemSettings.mcp_oauth_open_registration === 'boolean') {
         setMcpOpenRegistration(systemSettings.mcp_oauth_open_registration)
       }
+      setMcpRedirectUris((systemSettings.mcp_oauth_allowed_redirect_uris ?? []).join('\n'))
+      setMcpClientIds((systemSettings.mcp_oauth_allowed_client_ids ?? []).join('\n'))
       if (systemSettings.mcp_auth_mode) {
         const mode = String(systemSettings.mcp_auth_mode).toLowerCase()
         if (mode === 'bearer' || mode === 'oauth2') {
@@ -427,6 +437,8 @@ export function SettingsPage() {
         mcp_tools_enabled: mcpToolsEnabled,
         mcp_auth_mode: mcpAuthMode,
         mcp_oauth_open_registration: mcpOpenRegistration,
+        mcp_oauth_allowed_redirect_uris: toLines(mcpRedirectUris),
+        mcp_oauth_allowed_client_ids: toLines(mcpClientIds),
       }
       if (mcpAccessTokenTtlMinutes !== '') {
         payload.mcp_access_token_ttl_minutes = Number(mcpAccessTokenTtlMinutes)
@@ -1355,6 +1367,10 @@ export function SettingsPage() {
             mcpRefreshTokenTtlDays={mcpRefreshTokenTtlDays}
             setMcpRefreshTokenTtlDays={setMcpRefreshTokenTtlDays}
             mcpRefreshTokens={mcpRefreshTokens}
+            mcpRedirectUris={mcpRedirectUris}
+            setMcpRedirectUris={setMcpRedirectUris}
+            mcpClientIds={mcpClientIds}
+            setMcpClientIds={setMcpClientIds}
             mcpOpenRegistration={mcpOpenRegistration}
             setMcpOpenRegistration={setMcpOpenRegistration}
             onSave={handleSaveMcpSettings}
@@ -1453,6 +1469,10 @@ type MCPSettingsTabProps = {
   mcpRefreshTokenTtlDays: number | ''
   setMcpRefreshTokenTtlDays: (value: number | '') => void
   mcpRefreshTokens: MCPRefreshToken[]
+  mcpRedirectUris: string
+  setMcpRedirectUris: (value: string) => void
+  mcpClientIds: string
+  setMcpClientIds: (value: string) => void
   mcpOpenRegistration: boolean
   setMcpOpenRegistration: (value: boolean) => void
   mcpOAuthEvents: MCPOAuthEvent[]
@@ -1495,6 +1515,10 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
     mcpRefreshTokenTtlDays,
     setMcpRefreshTokenTtlDays,
     mcpRefreshTokens,
+    mcpRedirectUris,
+    setMcpRedirectUris,
+    mcpClientIds,
+    setMcpClientIds,
     mcpOpenRegistration,
     setMcpOpenRegistration,
     mcpOAuthEvents,
@@ -1564,7 +1588,7 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
     <div className="space-y-6">
       <div>
         <h2 className="text-2xl font-bold text-white mb-2">MCP</h2>
-        <p className="text-gray-400">Expose RAG as a FastMCP server for AuthMCP Gateway</p>
+        <p className="text-gray-400">Let MCP clients query and manage your knowledge bases</p>
       </div>
 
       <div className="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
@@ -1625,7 +1649,7 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
           <div className="text-sm font-medium text-gray-300">MCP Auth Mode</div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {[
-              { value: 'bearer', label: 'Bearer', help: 'Static MCP tokens (AuthMCP).' },
+              { value: 'bearer', label: 'Bearer', help: 'A token you create here and give to the client.' },
               { value: 'oauth2', label: 'OAuth2 PKCE', help: 'Direct clients with authorization code flow.' },
             ].map((mode) => (
               <label key={mode.value} className="flex items-start gap-2 text-gray-300">
@@ -1774,6 +1798,26 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
               </span>
             </span>
           </label>
+          <label className="block text-sm text-gray-300">
+            Allowed redirect addresses, one per line (for clients you set up by hand)
+            <textarea
+              className="mt-1 w-full px-4 py-2 bg-gray-700 border border-gray-600 rounded-lg text-white font-mono text-sm focus:border-primary-500 focus:ring-1 focus:ring-primary-500"
+              rows={2}
+              placeholder="https://app.example.com/oauth/callback"
+              value={mcpRedirectUris}
+              onChange={(e) => setMcpRedirectUris(e.target.value)}
+            />
+          </label>
+          <label className="block text-sm text-gray-300">
+            Allowed client IDs, one per line (empty: any client)
+            <textarea
+              className="mt-1 w-full px-4 py-2 bg-gray-700 border border-gray-600 rounded-lg text-white font-mono text-sm focus:border-primary-500 focus:ring-1 focus:ring-primary-500"
+              rows={2}
+              placeholder=""
+              value={mcpClientIds}
+              onChange={(e) => setMcpClientIds(e.target.value)}
+            />
+          </label>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <Field label="Access TTL (minutes)">
             <Input
@@ -1799,18 +1843,17 @@ function MCPSettingsTab(props: MCPSettingsTabProps) {
         </p>
 
         <div className="space-y-2">
-          <div className="text-sm font-medium text-gray-200">Connected clients (refresh tokens)</div>
+          <div className="text-sm font-medium text-gray-200">Connected clients</div>
           {mcpRefreshTokens.length === 0 && (
             <div className="text-sm text-gray-400">No clients connected yet</div>
           )}
           {mcpRefreshTokens.map((token) => (
             <div key={token.jti} className="flex items-center justify-between bg-gray-900 rounded-lg p-3 border border-gray-700">
               <div className="text-sm text-gray-200">
-                <div className="font-mono">jti: {token.jti}</div>
+                <div className="font-medium break-all">{token.client_name || token.client_id || token.jti}</div>
                 <div className="text-gray-400">admin: {token.admin_username}</div>
                 <div className="text-gray-400">created: {formatDateTime(token.created_at)}</div>
                 <div className="text-gray-400">expires: {formatDateTime(token.expires_at)}</div>
-                {token.revoked_at && <div className="text-red-300">revoked: {formatDateTime(token.revoked_at)}</div>}
               </div>
               <div className="flex gap-2">
                 <Button variant="secondary" onClick={() => onRevokeRefreshToken(token.jti)} disabled={saving}>

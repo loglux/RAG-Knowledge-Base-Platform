@@ -267,8 +267,8 @@ deprecated HTTP+SSE transport is not offered.
 - **OAuth 2.1**: authorization code with PKCE and resource indicators, rotating refresh tokens.
   Set the **public base URL** first; it is the issuer and the audience of the tokens. Clients can
   identify themselves with a Client ID Metadata Document or register at `/register`. Turn off
-  **Let clients register themselves** to accept only the client IDs and redirect addresses set
-  through the system settings API.
+  **Let clients register themselves** to accept only the client IDs and redirect addresses listed
+  in Settings.
 
 A client only sees the knowledge bases of the admin who authorized it. Disabling an admin ends
 their MCP access.

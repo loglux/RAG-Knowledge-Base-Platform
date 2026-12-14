@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 from app.dependencies import get_current_admin_id
-from app.models.database import AdminUser
+from app.models.database import AdminUser, MCPOAuthClient
 from app.services.mcp_tokens import list_mcp_refresh_tokens, revoke_mcp_refresh_token
 
 router = APIRouter(prefix="/mcp-refresh-tokens", tags=["mcp"])
@@ -19,6 +19,8 @@ class MCPRefreshTokenResponse(BaseModel):
     jti: str
     admin_user_id: int
     admin_username: str
+    client_id: str | None
+    client_name: str | None
     created_at: datetime
     expires_at: datetime
     revoked_at: datetime | None
@@ -38,12 +40,20 @@ async def list_refresh_tokens(
         select(AdminUser.id, AdminUser.username).where(AdminUser.id.in_(admin_ids))
     )
     admin_map = {row[0]: row[1] for row in result.all()}
+    clients = await db.execute(
+        select(MCPOAuthClient.client_id, MCPOAuthClient.client_name).where(
+            MCPOAuthClient.client_id.in_({t.client_id for t in tokens})
+        )
+    )
+    client_names = {row[0]: row[1] for row in clients.all()}
 
     return [
         MCPRefreshTokenResponse(
             jti=t.jti,
             admin_user_id=t.admin_user_id,
             admin_username=admin_map.get(t.admin_user_id, "unknown"),
+            client_id=t.client_id,
+            client_name=client_names.get(t.client_id or ""),
             created_at=t.created_at,
             expires_at=t.expires_at,
             revoked_at=t.revoked_at,

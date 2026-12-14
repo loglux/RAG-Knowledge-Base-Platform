@@ -129,9 +129,14 @@ async def list_mcp_tokens(db: AsyncSession, admin_user_id: int) -> List[MCPToken
 
 
 async def list_mcp_refresh_tokens(db: AsyncSession, admin_user_id: int) -> List[MCPRefreshToken]:
+    """The admin's live grants: one unrevoked, unexpired refresh token each."""
     result = await db.execute(
         select(MCPRefreshToken)
-        .where(MCPRefreshToken.admin_user_id == admin_user_id)
+        .where(
+            MCPRefreshToken.admin_user_id == admin_user_id,
+            MCPRefreshToken.revoked_at.is_(None),
+            MCPRefreshToken.expires_at > utcnow(),
+        )
         .order_by(MCPRefreshToken.created_at.desc())
     )
     return list(result.scalars().all())

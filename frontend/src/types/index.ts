@@ -612,6 +612,8 @@ export interface MCPRefreshToken {
   jti: string
   admin_user_id: number
   admin_username: string
+  client_id?: string | null
+  client_name?: string | null
   created_at: string
   expires_at: string
   revoked_at?: string | null

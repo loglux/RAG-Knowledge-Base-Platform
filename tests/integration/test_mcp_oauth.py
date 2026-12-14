@@ -19,7 +19,11 @@ from app.core.system_settings import SystemSettingsManager
 from app.mcp.server import get_mcp_app
 from app.models.database import AdminUser
 from app.services import mcp_clients
-from app.services.mcp_tokens import create_mcp_token, verify_mcp_access_token
+from app.services.mcp_tokens import (
+    create_mcp_token,
+    list_mcp_refresh_tokens,
+    verify_mcp_access_token,
+)
 
 BASE = "https://kb.example.com"
 RESOURCE = f"{BASE}/mcp"
@@ -430,3 +434,22 @@ async def test_handshake_revisions(oauth, monkeypatch, revision):
         assert [tool["name"] for tool in tools["tools"]] == ["list_knowledge_bases"]
         called = await rpc("tools/call", {"name": "list_knowledge_bases", "arguments": {}}, headers)
         assert called["isError"] is False
+
+
+@pytest.mark.asyncio
+async def test_client_list_shows_live_grants_only(oauth):
+    client, db, admin, password = oauth
+    client_id = await _register(client)
+    tokens = (
+        await client.post("/token", data=await _sign_in(client, admin, password, client_id))
+    ).json()
+    await client.post(
+        "/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": tokens["refresh_token"],
+            "client_id": client_id,
+        },
+    )
+    live = await list_mcp_refresh_tokens(db, admin.id)
+    assert [item.client_id for item in live] == [client_id]
